@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HyperDock</string>
+    <string name="settings_label">HyperDock 设置</string>
+    <string name="shortcut_settings_short">HyperDock 设置</string>
+    <string name="shortcut_settings_long">打开 HyperDock 设置页</string>
+    <string name="subtitle">V1.3 · 底层零唤醒 · 动态 1~3 行 · 长按拖拽分屏 / 小窗</string>
+    <string name="status_title">当前状态</string>
+    <string name="status_unknown">检测中…</string>
+    <string name="btn_root">1 · 检测 / 申请 Root 授权</string>
+    <string name="btn_overlay">2 · 授予悬浮窗权限</string>
+    <string name="btn_a11y">3 · 开启无障碍服务（窗口宿主，必做）</string>
+    <string name="btn_start">4 · 启动悬浮层</string>
+    <string name="a11y_label">HyperDock 悬浮窗口</string>
+    <string name="a11y_desc">仅用于给 HyperDock 的 Dock 弹层、拖拽预览和透明点击背板提供一个系统级窗口层（TYPE_ACCESSIBILITY_OVERLAY）。HyperOS 会封杀第三方普通悬浮窗，缺少这一层会导致 Dock 完全看不见。本服务不订阅任何无障碍事件、不读取屏幕内容，也不代替你点击任何东西。</string>
+    <string name="btn_stop">停止悬浮层</string>
+    <string name="btn_battery">忽略电池优化（保持后台常驻）</string>
+    <string name="touch_daemon_title">内置底角手势</string>
+    <string name="touch_daemon_desc">默认开启：以 Root 独占触摸设备（grab+uinput）监听左右下角斜滑，平时内核事件驱动零唤醒，不耗电、不丢抬手帧。关闭后释放 grab，改用轻量前台服务 + 透明点击背板，由 EdgeX 等外部手势软件唤起。</string>
+    <string name="test_title">底层通道自测</string>
+    <string name="btn_show_dock">手动呼出 Dock（排查用）</string>
+    <string name="btn_test_a">自测 A · 把首个最近应用开成原生小窗</string>
+    <string name="btn_test_b">自测 B · 把首个最近应用放进系统分屏</string>
+    <string name="test_hint">自测结果会显示在这里</string>
+    <string name="hint">用法：
+· 内置底角手势默认开启：从屏幕左右下角向屏内斜滑即可呼出 Dock
+· 备用外部唤起：可在 EdgeX 等手势软件里把动作绑定为打开「HyperDock」（或发送 ACTION_TOGGLE_DOCK）；也可直接点桌面图标
+· 在上方关闭「内置底角手势」会释放触摸占用（grab），改由透明点击背板负责点空白收起
+· Dock 固定每行 5 项：1~5 项显示 1 行、6~10 项显示 2 行、11 项及以上显示 3 行
+· 超过 15 项时，在 Dock 区域内上下滑动可浏览其余应用和末尾设置齿轮
+· 轻点图标松手 → 立即全屏秒切
+· 按住图标约 0.2 秒 → 进入拖拽（图标高亮，随后出现跟手预览）
+　- 拖回 Dock 原位置松手 → 取消
+　- 拖到上方 0~35％ → 目标应用放入上半屏，原应用留下半屏
+　- 拖到中段 35％~68％ → 目标应用以澎湃原生小窗打开
+　- 拖到下方 68％~100％（Dock 之外）→ 原应用留上半屏，目标应用放下半屏
+· 点 Dock 以外空白处 → 收起；8 秒无操作自动收起
+· 开启开机自启后，重启会自动拉起轻量前台服务
+
+三个能力全部走系统原生通道，不需要 LSPosed：
+· 小窗 = root 直连 IActivityTaskManager 事务 138
+· 分屏 = ActivityManager.startIntentInSplitScreen
+· 切应用 = am start --activity-reorder-to-front
+
+若 Dock 不出现：检查 Root、悬浮窗权限与无障碍宿主是否就绪。</string>
+</resources>

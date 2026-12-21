@@ -1,0 +1,14 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+_*.png
+_*.log
+probe-env/
+HyperDock-*.md
+/captures
+.externalNativeBuild
+.cxx
