@@ -62,8 +62,8 @@ object MiniWindow {
         RootShell.run("am start -n $comp --activity-reorder-to-front")
         Thread.sleep(420)
 
-        val fresh = RootController.refresh(context).firstOrNull { it.pkg == app.pkg }
-        val tid = fresh?.taskId ?: app.taskId
+        val freshId = RootController.findTaskId(app.pkg)
+        val tid = if (freshId >= 0) freshId else app.taskId
         if (tid != app.taskId) onRebound(tid)
 
         if (open(tid)) return true

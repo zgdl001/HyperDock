@@ -8,21 +8,17 @@ import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
+import android.widget.OverScroller
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
- * Dock 弹层本体（V1.2）：自绘、不挂子 View。
- *
- * <p>V1.2 相比 V1.1 的减法与统一：
- * <ul>
- *   <li>取消顶部白色拉动横条、取消跟手展开/收回动画、取消横向滚动；</li>
- *   <li>固定每行 5 列（应用 + 末尾设置齿轮）：1~5 项显示 1 行，6~10 项显示 2 行，
- *       11 项及以上显示 3 行（最大 3 行）；超过 15 项时在 Dock 区域内上下滑动浏览；</li>
- *   <li>交互统一：轻点松手 = 全屏秒切；上下划（仅 >3 行时）= 纵向滚动；
- *       按住图标约 185ms = 进入拖拽（由 Service 接管预览层与落点判定）。</li>
- * </ul>
+ * Dock 弹层本体（V1.5.5）：自绘、不挂子 View。
+ * - 固定每行 5 列（56dp 图标、14dp 圆角、12dp 间距与内边距，总宽 352dp）；
+ * - 超过 15 项时使用原生 OverScroller 做帧率无关的物理惯性滚动（修复 120Hz 下轻滑冲底问题）。
  */
 class DockBarView(context: Context) : View(context) {
 
@@ -38,6 +34,12 @@ class DockBarView(context: Context) : View(context) {
 
     var listener: Listener? = null
 
+    var palette: DockTheme.Palette = DockTheme.DARK
+        set(value) {
+            field = value
+            invalidate()
+        }
+
     var apps: List<RootController.RecentApp> = emptyList()
         set(value) {
             if (field.size == value.size &&
@@ -46,8 +48,9 @@ class DockBarView(context: Context) : View(context) {
                 return
             }
             field = value
+            scroller.abortAnimation()
+            removeCallbacks(flingRunnable)
             offsetY = 0f
-            scrollVel = 0f
             requestLayout()
             invalidate()
         }
@@ -60,7 +63,6 @@ class DockBarView(context: Context) : View(context) {
     private val outerRadiusDp = iconRadiusDp + padDp
     private val visibleCols = 5
     private val maxVisibleRows = 3
-    private val gearIconDp = 28f
 
     private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -72,11 +74,13 @@ class DockBarView(context: Context) : View(context) {
     private val clipPath = Path()
     private val tmpRect = RectF()
 
-    /** 齿轮图标（列表末尾设置入口） */
-    private var gear: android.graphics.drawable.Drawable? = null
-
-    // ---- 手势状态
+    // ---- 手势与原生滚动物理
     private enum class Mode { NONE, SCROLL_Y, DRAG }
+
+    private val scroller = OverScroller(context)
+    private val vc = ViewConfiguration.get(context)
+    private val minFlingVel = vc.scaledMinimumFlingVelocity
+    private val maxFlingVel = vc.scaledMaximumFlingVelocity
 
     private var mode = Mode.NONE
     private var downX = 0f
@@ -85,10 +89,8 @@ class DockBarView(context: Context) : View(context) {
     private var lastRawY = 0f
     private var startOffsetY = 0f
     private var offsetY = 0f
-    private var scrollVel = 0f
     private var activeIndex = -1
     private var pressedIndex = -1
-    private var pressedGear = false
 
     private var velocity: VelocityTracker? = null
 
@@ -105,18 +107,32 @@ class DockBarView(context: Context) : View(context) {
         }
     }
 
-    init {
-        setClickable(true)
-        setFocusable(false)
-        try {
-            gear = resources.getDrawable(R.drawable.ic_gear, null)
-        } catch (_: Throwable) {
+    private val flingRunnable = object : Runnable {
+        override fun run() {
+            if (mode != Mode.NONE) {
+                scroller.abortAnimation()
+                return
+            }
+            if (scroller.computeScrollOffset()) {
+                val max = maxOffsetY()
+                offsetY = scroller.currY.toFloat().coerceIn(0f, max)
+                invalidate()
+                if (!scroller.isFinished) {
+                    postOnAnimation(this)
+                }
+            }
         }
     }
 
+    init {
+        setClickable(true)
+        setFocusable(false)
+    }
+
     fun resetScroll() {
+        scroller.abortAnimation()
+        removeCallbacks(flingRunnable)
         offsetY = 0f
-        scrollVel = 0f
         invalidate()
     }
 
@@ -126,8 +142,8 @@ class DockBarView(context: Context) : View(context) {
     private fun gapPx() = dp(gapDp)
     private fun padPx() = dp(padDp)
 
-    /** 总项数：全部最近应用 + 末尾 1 个设置齿轮（无应用时为 0） */
-    private fun totalItems(): Int = if (apps.isEmpty()) 0 else apps.size + 1
+    /** 总项数：全部最近应用（设置齿轮已移到独立的 BottomActionBarView） */
+    private fun totalItems(): Int = apps.size
 
     private fun totalRows(): Int {
         val total = totalItems()
@@ -160,7 +176,7 @@ class DockBarView(context: Context) : View(context) {
         setMeasuredDimension(w.toInt(), h.toInt())
     }
 
-    /** 第 idx 项（0..apps.size-1 为应用，apps.size 为设置齿轮）的绘制矩形 */
+    /** 第 idx 项的绘制矩形 */
     private fun slotRectAt(idx: Int): RectF {
         val icon = iconPx()
         val gap = gapPx()
@@ -171,8 +187,6 @@ class DockBarView(context: Context) : View(context) {
         val y = pad + row * (icon + gap) - offsetY
         return RectF(x, y, x + icon, y + icon)
     }
-
-    private fun gearRect(): RectF = slotRectAt(apps.size)
 
     // ---------------------------------------------------------------- 绘制
 
@@ -186,31 +200,30 @@ class DockBarView(context: Context) : View(context) {
         val full = RectF(0f, 0f, w, h)
         val outerR = dp(outerRadiusDp).coerceAtMost(h / 2f)
         val innerR = dp(iconRadiusDp)
+        val p = palette
 
-        // 毛玻璃底块：深色基底 + 顶部微亮高光
-        bg.color = 0xF2141722.toInt()
+        bg.color = p.panelBg
         canvas.drawRoundRect(full, outerR, outerR, bg)
 
         canvas.save()
         clipPath.reset()
         clipPath.addRoundRect(full, outerR, outerR, Path.Direction.CW)
         canvas.clipPath(clipPath)
-        bg.color = 0x0DFFFFFF
+        bg.color = p.panelHighlight
         canvas.drawRect(0f, 0f, w, h * 0.45f, bg)
         canvas.restore()
 
-        edge.color = 0x1FFFFFFF
+        edge.color = p.panelStroke
         edge.strokeWidth = dp(1f)
         canvas.drawRoundRect(full, outerR, outerR, edge)
 
         if (apps.isEmpty()) {
-            text.color = 0x66FFFFFF
+            text.color = p.textMuted
             text.textSize = dp(12f)
             canvas.drawText("暂无最近应用", w / 2f, h / 2f + dp(4f), text)
             return
         }
 
-        // 内容区按当前外框内缩裁剪，纵向滚动时内容在卡片内平滑裁切
         canvas.save()
         clipPath.reset()
         val clipPad = dp(2f)
@@ -228,7 +241,7 @@ class DockBarView(context: Context) : View(context) {
             ) continue
 
             if (i == pressedIndex) {
-                bg.color = 0x2EFFFFFF
+                bg.color = p.pressedBg
                 tmpRect.set(box.left - dp(3f), box.top - dp(3f), box.right + dp(3f), box.bottom + dp(3f))
                 canvas.drawRoundRect(tmpRect, innerR + dp(2f), innerR + dp(2f), bg)
             }
@@ -243,37 +256,16 @@ class DockBarView(context: Context) : View(context) {
                 icon.draw(canvas)
                 canvas.restore()
             } else {
-                bg.color = 0x33FFFFFF
+                bg.color = p.iconFallbackBg
                 canvas.drawRoundRect(box, innerR, innerR, bg)
-                text.color = 0xCCFFFFFF.toInt()
+                text.color = p.textPrimary
                 text.textSize = dp(16f)
                 val initial = apps[i].label.take(1)
                 canvas.drawText(initial, box.centerX(), box.centerY() + dp(6f), text)
             }
         }
 
-        drawGear(canvas, innerR, w, h)
-
         canvas.restore()
-    }
-
-    private fun drawGear(canvas: Canvas, innerR: Float, w: Float, h: Float) {
-        val g = gear ?: return
-        if (apps.isEmpty()) return
-        val box = gearRect()
-        if (box.right < -dp(8f) || box.left > w + dp(8f) ||
-            box.bottom < -dp(8f) || box.top > h + dp(8f)
-        ) return
-
-        bg.color = if (pressedGear) 0x3DFFFFFF else 0x1EFFFFFF
-        canvas.drawRoundRect(box, innerR, innerR, bg)
-
-        val gSize = dp(gearIconDp)
-        val gx = box.centerX() - gSize / 2f
-        val gy = box.centerY() - gSize / 2f
-        g.setBounds(gx.toInt(), gy.toInt(), (gx + gSize).toInt(), (gy + gSize).toInt())
-        g.alpha = 0xE6
-        g.draw(canvas)
     }
 
     // ---------------------------------------------------------------- 触摸
@@ -287,15 +279,15 @@ class DockBarView(context: Context) : View(context) {
 
             MotionEvent.ACTION_DOWN -> {
                 removeCallbacks(longPressRunnable)
+                removeCallbacks(flingRunnable)
+                if (!scroller.isFinished) scroller.abortAnimation()
                 downX = e.x
                 downY = e.y
                 lastRawX = e.rawX
                 lastRawY = e.rawY
                 startOffsetY = offsetY
-                scrollVel = 0f
                 mode = Mode.NONE
-                pressedGear = apps.isNotEmpty() && gearRect().contains(e.x, e.y)
-                activeIndex = if (pressedGear) -1 else indexAt(e.x, e.y)
+                activeIndex = indexAt(e.x, e.y)
                 pressedIndex = activeIndex
                 velocity?.recycle()
                 velocity = VelocityTracker.obtain().also { it.addMovement(e) }
@@ -321,9 +313,7 @@ class DockBarView(context: Context) : View(context) {
                     }
                     if (hypot(dx, dy) > slop) {
                         pressedIndex = -1
-                        pressedGear = false
                         if (maxOffsetY() > 0f && ady >= adx) {
-                            // 超过 3 行才允许纵向滚动；重新锚定起点避免跳变
                             mode = Mode.SCROLL_Y
                             downY = e.y
                             startOffsetY = offsetY
@@ -348,17 +338,18 @@ class DockBarView(context: Context) : View(context) {
                 velocity?.addMovement(e)
                 when (mode) {
                     Mode.SCROLL_Y -> {
-                        velocity?.computeCurrentVelocity(1000)
-                        val vy = velocity?.yVelocity ?: 0f
-                        scrollVel = -vy * 0.14f
-                        flingY()
+                        velocity?.computeCurrentVelocity(1000, maxFlingVel.toFloat())
+                        val vy = (velocity?.yVelocity ?: 0f).roundToInt()
+                        val max = maxOffsetY().roundToInt()
+                        if (max > 0 && abs(vy) >= minFlingVel) {
+                            scroller.fling(0, offsetY.roundToInt(), 0, -vy, 0, 0, 0, max)
+                            postOnAnimation(flingRunnable)
+                        }
                     }
                     Mode.DRAG -> listener?.onDragEnd(e.rawX, e.rawY)
                     else -> {
                         val idx = indexAt(e.x, e.y)
-                        if (pressedGear && gearRect().contains(e.x, e.y)) {
-                            listener?.onOpenSettings()
-                        } else if (activeIndex >= 0 && idx == activeIndex &&
+                        if (activeIndex >= 0 && idx == activeIndex &&
                             hypot(e.x - downX, e.y - downY) <= slop * 2.5f
                         ) {
                             listener?.onTap(apps[activeIndex])
@@ -388,37 +379,9 @@ class DockBarView(context: Context) : View(context) {
         mode = Mode.NONE
         activeIndex = -1
         pressedIndex = -1
-        pressedGear = false
         velocity?.recycle()
         velocity = null
         invalidate()
-    }
-
-    /** 纵向惯性衰减（仅 >3 行时生效） */
-    private fun flingY() {
-        if (abs(scrollVel) < dp(20f)) {
-            scrollVel = 0f
-            return
-        }
-        postOnAnimation(object : Runnable {
-            override fun run() {
-                if (scrollVel == 0f || mode != Mode.NONE) return
-                val max = maxOffsetY()
-                if (max <= 0f) {
-                    scrollVel = 0f
-                    return
-                }
-                val next = (offsetY + scrollVel).coerceIn(0f, max)
-                offsetY = next
-                scrollVel *= 0.88f
-                invalidate()
-                if (abs(scrollVel) > dp(4f) && next > 0f && next < max) {
-                    postOnAnimation(this)
-                } else {
-                    scrollVel = 0f
-                }
-            }
-        })
     }
 
     private fun indexAt(x: Float, y: Float): Int {
@@ -430,6 +393,15 @@ class DockBarView(context: Context) : View(context) {
             ) return i
         }
         return -1
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(longPressRunnable)
+        removeCallbacks(flingRunnable)
+        scroller.abortAnimation()
+        velocity?.recycle()
+        velocity = null
+        super.onDetachedFromWindow()
     }
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density

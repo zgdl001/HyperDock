@@ -429,7 +429,8 @@ static int judge_frame(void) {
         g_down_py = py;
         g_down_ms = now_ms();
         g_left_side = px < g_screen_w * 0.5f;
-        g_in_corner = in_corner(px, py);
+        /* 面板已弹出（g_guard_on）时暂停底角暂存，消除左下/右下圆钮与键盘边角键的 120ms 延迟或误吞 */
+        g_in_corner = g_guard_on ? 0 : in_corner(px, py);
 
         if (!g_in_corner) {
             /* 非角区：先看 guard 点空白收起 */

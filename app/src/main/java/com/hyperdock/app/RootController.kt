@@ -123,6 +123,7 @@ object RootController {
         val seen = HashSet<String>()
         for ((pkg, taskId) in rows) {
             if (pkg in BLACKLIST) continue
+            if (AppFilterManager.isFiltered(context, pkg)) continue
             if (pkg == fg) continue
             if (!seen.add(pkg)) continue
 
@@ -176,28 +177,77 @@ object RootController {
         return meta
     }
 
+    /** 供 AllAppsView / SearchPanelView 按需复用有界 LRU 图标缓存，不解码全机图标 */
+    fun iconOf(context: Context, pkg: String): Drawable? = metaOf(context, pkg)?.icon
+
+    /** 不过滤当前前台包名，直查该包最新 taskId（修复冷门应用开小窗重试失败） */
+    fun findTaskId(pkg: String): Int {
+        val raw = RootShell.execTimed("dumpsys activity recents | grep \"Recent #\" | head -n 80", 1500L)
+            ?: return -1
+        for (line in raw.lineSequence()) {
+            if (!line.contains("Recent #")) continue
+            if (PKG_PATTERN.find(line)?.groupValues?.get(1) == pkg) {
+                return TASK_PATTERN.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            }
+        }
+        return -1
+    }
+
     // ---------------------------------------------------------------- 动作
 
     /**
-     * 全屏秒切。优先 component 级 reorder-to-front（不重建 Activity），失败再走 monkey。
+     * 全屏秒切。优先 component 级 reorder-to-front（不重建 Activity），失败再用解析出的
+     * 启动组件或 LAUNCHER 意图兜底；严禁调用 monkey（会触发系统 thawRotation 解除方向锁定）。
      */
     fun switchTo(context: Context, app: RecentApp): Boolean {
         val comp = "${app.component.packageName}/${app.component.className}"
+        if (startWithReorder(comp, app.pkg, 380)) return true
 
+        val resolved = resolveLauncherComponent(context, app.pkg)
+        if (resolved != null && resolved != comp) {
+            if (startWithReorder(resolved, app.pkg, 380)) return true
+        }
+
+        val target = resolved ?: comp
+        val ok = run(
+            "am start --user 0 -a android.intent.action.MAIN " +
+                "-c android.intent.category.LAUNCHER -n $target -f 0x10200000"
+        )
+        Log.i(TAG, "LAUNCHER intent fallback ${app.pkg}: ok=$ok")
+        return waitForeground(app.pkg, 900)
+    }
+
+    private fun startWithReorder(comp: String, pkg: String, waitMs: Long): Boolean {
         val out = exec("am start -n $comp --activity-reorder-to-front")
         val bad = out.contains("Error", true) ||
                 out.contains("Unknown option", true) ||
                 out.contains("Exception", true) ||
                 out.contains("Warning", true) && !out.contains("Starting", true)
         if (!bad) {
-            if (waitForeground(app.pkg, 380)) return true
-        } else {
-            Log.w(TAG, "reorder-to-front 被拒：${out.trim().replace('\n', '|')}")
+            if (waitForeground(pkg, waitMs)) return true
+            return false
         }
+        Log.w(TAG, "reorder-to-front 被拒：${out.trim().replace('\n', '|')}")
+        return false
+    }
 
-        val monkey = run("monkey -p ${app.pkg} -c android.intent.category.LAUNCHER 1")
-        Log.i(TAG, "monkey fallback ${app.pkg}: ok=$monkey")
-        return waitForeground(app.pkg, 900)
+    private fun resolveLauncherComponent(context: Context, pkg: String): String? {
+        try {
+            context.packageManager.getLaunchIntentForPackage(pkg)
+                ?.component?.flattenToShortString()
+                ?.takeIf { it.startsWith("$pkg/") }
+                ?.let { return it }
+        } catch (t: Throwable) {
+            Log.w(TAG, "getLaunchIntentForPackage failed: $pkg", t)
+        }
+        val out = exec("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $pkg")
+        for (line in out.lineSequence().toList().asReversed()) {
+            val s = line.trim()
+            val slash = s.indexOf('/')
+            if (slash <= 0 || slash == s.length - 1) continue
+            if (s.substring(0, slash) == pkg) return s
+        }
+        return null
     }
 
     /** 轮询前台包名，命中立即返回 */

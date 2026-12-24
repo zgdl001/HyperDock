@@ -40,6 +40,19 @@ class DragPreviewView(context: Context) : View(context) {
             invalidate()
         }
 
+    /**
+     * 取消区形态：false = NORMAL 态，拖回原 Dock 卡片矩形内取消；
+     * true = ALL_APPS / SEARCH 大面板态，改用屏幕最底部 90~100% 全宽横条取消，
+     * 避免大面板遮挡小窗和下半屏。
+     */
+    var cancelStrip: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
     /** 跟手的浮标 */
     var fingerX = 0f
         set(value) {
@@ -81,7 +94,7 @@ class DragPreviewView(context: Context) : View(context) {
         drawZone(canvas, 0f, h * topEnd, Zone.TOP_SPLIT, "松手：放入上半屏", false)
         drawZone(canvas, h * topEnd, h * midEnd, Zone.MINI, "松手：澎湃小窗", false)
         drawZone(canvas, h * midEnd, h, Zone.BOTTOM_SPLIT, "松手：放入下半屏", true)
-        drawCancelDock(canvas, ox, oy)
+        if (cancelStrip) drawCancelStrip(canvas) else drawCancelDock(canvas, ox, oy)
 
         drawFinger(canvas, ox, oy)
     }
@@ -138,6 +151,33 @@ class DragPreviewView(context: Context) : View(context) {
     }
 
     private val outerCancelRadius = 26f
+
+    private val cancelStart = 0.90f
+
+    /** 大面板态取消区：屏幕最底部 90~100% 全宽横条 */
+    private fun drawCancelStrip(canvas: Canvas) {
+        val h = height.toFloat()
+        val top = h * cancelStart
+        val active = zone == Zone.CANCEL
+        val inset = dp(10f)
+        val rect = RectF(inset, top + dp(6f), width - inset, h - dp(6f))
+        val r = dp(20f)
+        fill.color = if (active) 0x33FF5A5A else 0x0AFF5A5A
+        canvas.drawRoundRect(rect, r, r, fill)
+
+        stroke.pathEffect = DashPathEffect(floatArrayOf(dp(10f), dp(7f)), 0f)
+        stroke.color = if (active) 0xFFFF5A5A.toInt() else 0x80FF5A5A.toInt()
+        stroke.strokeWidth = if (active) dp(3f) else dp(1.8f)
+        canvas.drawRoundRect(rect, r, r, stroke)
+        stroke.pathEffect = null
+
+        val text = if (active) "松手：取消" else "拖到此处松手取消"
+        drawPill(
+            canvas, rect.centerX(), rect.centerY(), text, active,
+            0xFFFF5A5A.toInt(),
+            dim = !active
+        )
+    }
 
     private fun drawPill(
         canvas: Canvas,
@@ -214,9 +254,13 @@ class DragPreviewView(context: Context) : View(context) {
      * 先看是否落在原 Dock 卡片矩形内（取消），再按 rawY 比例分上/中/下三区。
      */
     fun zoneAt(rawX: Float, rawY: Float): Zone {
-        if (!dockBounds.isEmpty && dockBounds.contains(rawX, rawY)) return Zone.CANCEL
         val h = if (height > 0) height.toFloat() else resources.displayMetrics.heightPixels.toFloat().coerceAtLeast(1f)
         val r = rawY / h
+        if (cancelStrip) {
+            if (r >= cancelStart) return Zone.CANCEL
+        } else if (!dockBounds.isEmpty && dockBounds.contains(rawX, rawY)) {
+            return Zone.CANCEL
+        }
         return when {
             r < topEnd -> Zone.TOP_SPLIT
             r < midEnd -> Zone.MINI

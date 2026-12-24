@@ -5,24 +5,34 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
-import android.widget.Button
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsetsController
 import android.widget.CompoundButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.roundToInt
 
 /**
- * 设置页（不再作为桌面图标入口，桌面图标已让位给 [SummonActivity]）。
- *
- * <p>保留三项状态、四个授权/启动按钮、两颗自测按钮，外加「内置底角手势」开关。
- * 开关关闭时停止 hd_touchd 并释放 EVIOCGRAB，外部唤起（图标 / ACTION_SUMMON）不受影响。
+ * 正式版设置页（V1.5.5）：
+ *  - 纯原生零依赖实现，完整支持「跟随系统 / 深色 / 浅色」实时换肤（含状态栏与导航栏图标反色）；
+ *  - 移除早期底层测试面板，权限状态智能收敛（已就绪项自动折叠为紧凑绿点，缺失项展示直达授权按钮）；
+ *  - 完整保留 Root 写入无障碍（含回读验证）、悬浮层启停、内置底角手势开关、主题/键盘与屏蔽应用入口。
  */
 class SettingsActivity : Activity() {
 
@@ -30,7 +40,7 @@ class SettingsActivity : Activity() {
         private const val REQ_NOTIF = 1001
         private const val TAG = "HyperDock"
 
-        /** 开关持久化键 */
+        /** 开关持久化键（供 DockOverlayService / BootReceiver 共用） */
         const val PREFS = "hyperdock_prefs"
         const val KEY_TOUCH_DAEMON = "touch_daemon_enabled"
 
@@ -40,56 +50,65 @@ class SettingsActivity : Activity() {
                 .getBoolean(KEY_TOUCH_DAEMON, true)
     }
 
-    private lateinit var tvRoot: TextView
-    private lateinit var tvOverlay: TextView
-    private lateinit var tvService: TextView
-    private lateinit var tvA11y: TextView
-    private lateinit var tvResult: TextView
-    private lateinit var btnStart: Button
-    private lateinit var swTouch: Switch
+    private data class PermRow(
+        val dot: View,
+        val title: TextView,
+        val detail: TextView,
+        val action: TextView
+    )
 
     private val ui = Handler(Looper.getMainLooper())
+    private lateinit var palette: DockTheme.Palette
+
+    private lateinit var scrollView: ScrollView
+    private lateinit var tvAppName: TextView
+    private lateinit var tvVersionBadge: TextView
+    private lateinit var tvSubtitle: TextView
+
+    // 卡片容器（用于实时换肤）
+    private val cards = ArrayList<LinearLayout>()
+    private val sectionTitles = ArrayList<TextView>()
+    private val primaryTexts = ArrayList<TextView>()
+    private val secondaryTexts = ArrayList<TextView>()
+    private val dividers = ArrayList<View>()
+
+    // 运行总控
+    private lateinit var serviceDot: View
+    private lateinit var tvServiceTitle: TextView
+    private lateinit var tvServiceDesc: TextView
+    private lateinit var btnStart: TextView
+    private lateinit var btnStop: TextView
+
+    // 权限紧凑行
+    private lateinit var rowRoot: PermRow
+    private lateinit var rowOverlay: PermRow
+    private lateinit var rowA11y: PermRow
+    private lateinit var rowBattery: PermRow
+
+    // 外观与交互
+    private lateinit var themeSegmentBar: LinearLayout
+    private lateinit var segSystem: TextView
+    private lateinit var segDark: TextView
+    private lateinit var segLight: TextView
+
+    private lateinit var kbSegmentBar: LinearLayout
+    private lateinit var segKb26: TextView
+    private lateinit var segKbT9: TextView
+
+    private lateinit var tvBlockedDesc: TextView
+    private lateinit var tvBlockedArrow: TextView
+    private lateinit var swTouch: Switch
+    private lateinit var tvHint: TextView
+
+    private var okColor = 0xFF34C759.toInt()
+    private var warnColor = 0xFFFF9F0A.toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
-
-        tvRoot = findViewById(R.id.tvRootStatus)
-        tvOverlay = findViewById(R.id.tvOverlayStatus)
-        tvService = findViewById(R.id.tvServiceStatus)
-        tvA11y = findViewById(R.id.tvA11yStatus)
-        tvResult = findViewById(R.id.tvTestResult)
-        btnStart = findViewById(R.id.btnStart)
-        swTouch = findViewById(R.id.swTouchDaemon)
-
-        findViewById<Button>(R.id.btnRoot).setOnClickListener { requestRoot() }
-        findViewById<Button>(R.id.btnOverlay).setOnClickListener { requestOverlay() }
-        findViewById<Button>(R.id.btnA11y).setOnClickListener { enableA11y() }
-        btnStart.setOnClickListener { toggleService() }
-        findViewById<Button>(R.id.btnStop).setOnClickListener { stopService() }
-        findViewById<Button>(R.id.btnTestA).setOnClickListener { testMiniWindow() }
-        findViewById<Button>(R.id.btnTestB).setOnClickListener { testSplit() }
-        findViewById<Button>(R.id.btnShowDock).setOnClickListener { showDockManually() }
-        findViewById<Button>(R.id.btnBattery).setOnClickListener { requestIgnoreBattery() }
-
-        // 内置底角手势开关：读取持久化状态，切换时同步给 Service
-        val enabled = touchDaemonEnabled(this)
-        swTouch.isChecked = enabled
-        DockOverlayService.touchDaemonEnabled = enabled
-        swTouch.setOnCheckedChangeListener { _: CompoundButton, checked: Boolean ->
-            getSharedPreferences(PREFS, MODE_PRIVATE)
-                .edit().putBoolean(KEY_TOUCH_DAEMON, checked).apply()
-            DockOverlayService.touchDaemonEnabled = checked
-            val svc = DockOverlayService.current()
-            if (svc != null) {
-                svc.applyTouchDaemonEnabled(checked)
-                toast(if (checked) "内置底角手势已启用" else "内置底角手势已关闭，grab 已释放")
-            } else if (checked) {
-                toast("将在悬浮层启动时启用内置底角手势")
-            } else {
-                toast("内置底角手势已关闭")
-            }
-        }
+        AppFilterManager.init(this)
+        palette = DockTheme.resolve(this)
+        buildUi()
+        applyThemeColors()
 
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -100,63 +119,631 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        val resolved = DockTheme.resolve(this)
+        if (resolved.isDark != palette.isDark) {
+            palette = resolved
+            applyThemeColors()
+        }
+        updateBlockedSummary()
+        updateSegmentStyles()
         refresh()
     }
 
-    // ------------------------------------------------------------ 状态
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        palette = DockTheme.resolve(this, newConfig)
+        applyThemeColors()
+    }
+
+    // ------------------------------------------------------------ 构建原生 UI
+
+    private fun buildUi() {
+        scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            fitsSystemWindows = true
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(28))
+        }
+
+        // 顶部标题栏
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tvAppName = TextView(this).apply {
+            text = getString(R.string.app_name)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        primaryTexts.add(tvAppName)
+
+        tvVersionBadge = TextView(this).apply {
+            text = "V1.5.5"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(10)
+            }
+        }
+        headerRow.addView(tvAppName)
+        headerRow.addView(tvVersionBadge)
+        content.addView(headerRow)
+
+        tvSubtitle = TextView(this).apply {
+            text = getString(R.string.subtitle)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(18)
+            }
+        }
+        secondaryTexts.add(tvSubtitle)
+        content.addView(tvSubtitle)
+
+        // ===== 卡片 1：运行状态与总控 =====
+        val serviceCard = addCard(content, 0)
+        val svcHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        serviceDot = makeDot()
+        val svcTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+            }
+        }
+        tvServiceTitle = TextView(this).apply {
+            text = "悬浮层：检测中…"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        primaryTexts.add(tvServiceTitle)
+
+        tvServiceDesc = TextView(this).apply {
+            text = "检查运行与缓存状态中"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) }
+        }
+        secondaryTexts.add(tvServiceDesc)
+        svcTextCol.addView(tvServiceTitle)
+        svcTextCol.addView(tvServiceDesc)
+        svcHeader.addView(serviceDot)
+        svcHeader.addView(svcTextCol)
+        serviceCard.addView(svcHeader)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+        }
+        btnStart = makeActionButton("启动悬浮层") { toggleService() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+        }
+        btnStop = makeActionButton("停止") { stopService() }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(92), dp(44)).apply {
+                marginStart = dp(10)
+            }
+        }
+        btnRow.addView(btnStart)
+        btnRow.addView(btnStop)
+        serviceCard.addView(btnRow)
+
+        // ===== 卡片 2：外观与交互 =====
+        addSectionTitle(content, "外观与交互")
+        val prefCard = addCard(content, 6)
+
+        // 主题模式
+        val tvThemeLabel = makeRowTitle("主题模式")
+        prefCard.addView(tvThemeLabel)
+        themeSegmentBar = makeSegmentContainer()
+        segSystem = makeSegmentItem("跟随系统") { onSelectTheme(DockTheme.MODE_SYSTEM) }
+        segDark = makeSegmentItem("深色") { onSelectTheme(DockTheme.MODE_DARK) }
+        segLight = makeSegmentItem("浅色") { onSelectTheme(DockTheme.MODE_LIGHT) }
+        themeSegmentBar.addView(segSystem)
+        themeSegmentBar.addView(segDark)
+        themeSegmentBar.addView(segLight)
+        prefCard.addView(themeSegmentBar)
+
+        addDivider(prefCard)
+
+        // 默认搜索键盘
+        val tvKbLabel = makeRowTitle("默认搜索键盘")
+        prefCard.addView(tvKbLabel)
+        kbSegmentBar = makeSegmentContainer()
+        segKb26 = makeSegmentItem("26 键") { onSelectKeyboard(false) }
+        segKbT9 = makeSegmentItem("九宫格") { onSelectKeyboard(true) }
+        kbSegmentBar.addView(segKb26)
+        kbSegmentBar.addView(segKbT9)
+        prefCard.addView(kbSegmentBar)
+
+        addDivider(prefCard)
+
+        // 屏蔽与隐藏应用
+        val blockedRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+            setOnClickListener {
+                startActivity(Intent(this@SettingsActivity, BlockedAppsActivity::class.java))
+            }
+        }
+        val blockedCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val tvBlockedTitle = TextView(this).apply {
+            text = getString(R.string.blocked_title)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        primaryTexts.add(tvBlockedTitle)
+        tvBlockedDesc = TextView(this).apply {
+            text = getString(R.string.blocked_desc_default)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) }
+        }
+        secondaryTexts.add(tvBlockedDesc)
+        blockedCol.addView(tvBlockedTitle)
+        blockedCol.addView(tvBlockedDesc)
+
+        tvBlockedArrow = TextView(this).apply {
+            text = "›"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setPadding(dp(8), 0, dp(2), 0)
+        }
+        secondaryTexts.add(tvBlockedArrow)
+        blockedRow.addView(blockedCol)
+        blockedRow.addView(tvBlockedArrow)
+        prefCard.addView(blockedRow)
+
+        addDivider(prefCard)
+
+        // 内置底角手势
+        val touchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        val touchCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val tvTouchTitle = TextView(this).apply {
+            text = getString(R.string.touch_daemon_title)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        primaryTexts.add(tvTouchTitle)
+        val tvTouchDesc = TextView(this).apply {
+            text = "默认开启：左右下角斜滑秒弹（空闲 0% CPU）；关闭后改由外部手势唤起"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) }
+        }
+        secondaryTexts.add(tvTouchDesc)
+        touchCol.addView(tvTouchTitle)
+        touchCol.addView(tvTouchDesc)
+
+        val enabled = touchDaemonEnabled(this)
+        DockOverlayService.touchDaemonEnabled = enabled
+        swTouch = Switch(this).apply {
+            isChecked = enabled
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) }
+            setOnCheckedChangeListener { _: CompoundButton, checked: Boolean ->
+                getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .edit().putBoolean(KEY_TOUCH_DAEMON, checked).apply()
+                DockOverlayService.touchDaemonEnabled = checked
+                val svc = DockOverlayService.current()
+                if (svc != null) {
+                    svc.applyTouchDaemonEnabled(checked)
+                    toast(if (checked) "内置底角手势已启用" else "内置底角手势已关闭")
+                } else {
+                    toast(if (checked) "将在启动悬浮层时启用内置底角手势" else "内置底角手势已关闭")
+                }
+                refresh()
+            }
+        }
+        touchRow.addView(touchCol)
+        touchRow.addView(swTouch)
+        prefCard.addView(touchRow)
+
+        // ===== 卡片 3：环境与权限 =====
+        addSectionTitle(content, "环境与权限")
+        val permCard = addCard(content, 6)
+        rowRoot = addPermRow(permCard, "Root 权限", "检测中…", "授权") { requestRoot() }
+        addDivider(permCard)
+        rowOverlay = addPermRow(permCard, "悬浮窗权限", "检测中…", "去开启") { requestOverlay() }
+        addDivider(permCard)
+        rowA11y = addPermRow(permCard, "无障碍窗口宿主", "检测中…", "一键开启") { enableA11y() }
+        addDivider(permCard)
+        rowBattery = addPermRow(permCard, "后台保活（忽略电池优化）", "检测中…", "去设置") { requestIgnoreBattery() }
+
+        // ===== 底部简明用法 =====
+        addSectionTitle(content, "快捷手势说明")
+        val hintCard = addCard(content, 6)
+        tvHint = TextView(this).apply {
+            text = getString(R.string.hint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setLineSpacing(dp(4).toFloat(), 1f)
+        }
+        secondaryTexts.add(tvHint)
+        hintCard.addView(tvHint)
+
+        scrollView.addView(content)
+        setContentView(scrollView)
+    }
+
+    private fun addSectionTitle(parent: LinearLayout, title: String) {
+        val tv = TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.06f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(18)
+                marginStart = dp(4)
+            }
+        }
+        sectionTitles.add(tv)
+        parent.addView(tv)
+    }
+
+    private fun addCard(parent: LinearLayout, topMarginDp: Int): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(topMarginDp)
+            }
+        }
+        cards.add(card)
+        parent.addView(card)
+        return card
+    }
+
+    private fun addDivider(parent: LinearLayout) {
+        val v = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                1
+            ).apply {
+                topMargin = dp(12)
+                bottomMargin = dp(12)
+            }
+        }
+        dividers.add(v)
+        parent.addView(v)
+    }
+
+    private fun makeRowTitle(text: String): TextView {
+        val tv = TextView(this).apply {
+            this.text = text
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        primaryTexts.add(tv)
+        return tv
+    }
+
+    private fun makeSegmentContainer(): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38)
+            ).apply { topMargin = dp(8) }
+        }
+
+    private fun makeSegmentItem(label: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeActionButton(label: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeDot(): View =
+        View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(9), dp(9))
+        }
+
+    private fun addPermRow(
+        parent: LinearLayout,
+        titleText: String,
+        initialDetail: String,
+        actionLabel: String,
+        onAction: () -> Unit
+    ): PermRow {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val dot = makeDot()
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+            }
+        }
+        val title = TextView(this).apply {
+            text = titleText
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        primaryTexts.add(title)
+        val detail = TextView(this).apply {
+            text = initialDetail
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(1) }
+        }
+        secondaryTexts.add(detail)
+        col.addView(title)
+        col.addView(detail)
+
+        val action = TextView(this).apply {
+            text = actionLabel
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) }
+            setOnClickListener { onAction() }
+        }
+        row.addView(dot)
+        row.addView(col)
+        row.addView(action)
+        parent.addView(row)
+        return PermRow(dot, title, detail, action)
+    }
+
+    // ------------------------------------------------------------ 主题实时换肤
+
+    private fun applyThemeColors() {
+        val p = palette
+        val pageBg = if (p.isDark) 0xFF0E111A.toInt() else 0xFFF2F4F8.toInt()
+        val cardBg = if (p.isDark) 0xFF171B26.toInt() else 0xFFFFFFFF.toInt()
+        val segBg = if (p.isDark) 0xFF0F131D.toInt() else 0xFFE9ECF2.toInt()
+        okColor = if (p.isDark) 0xFF34D399.toInt() else 0xFF16A34A.toInt()
+        warnColor = if (p.isDark) 0xFFFBBF24.toInt() else 0xFFD97706.toInt()
+
+        scrollView.setBackgroundColor(pageBg)
+        applySystemBars(pageBg, !p.isDark)
+
+        for (c in cards) {
+            c.background = roundRect(cardBg, dp(16), p.panelStroke, 1)
+        }
+        for (tv in sectionTitles) tv.setTextColor(p.textMuted)
+        for (tv in primaryTexts) tv.setTextColor(p.textPrimary)
+        for (tv in secondaryTexts) tv.setTextColor(p.textSecondary)
+        for (d in dividers) d.setBackgroundColor(p.divider)
+
+        tvVersionBadge.setTextColor(p.accent)
+        tvVersionBadge.background = roundRect(p.accentBg, dp(8), 0, 0)
+
+        btnStart.setTextColor(0xFFFFFFFF.toInt())
+        btnStart.background = roundRect(p.accent, dp(12), 0, 0)
+
+        btnStop.setTextColor(p.textPrimary)
+        btnStop.background = roundRect(segBg, dp(12), p.panelStroke, 1)
+
+        themeSegmentBar.background = roundRect(segBg, dp(10), 0, 0)
+        kbSegmentBar.background = roundRect(segBg, dp(10), 0, 0)
+
+        stylePermAction(rowRoot.action)
+        stylePermAction(rowOverlay.action)
+        stylePermAction(rowA11y.action)
+        stylePermAction(rowBattery.action)
+
+        updateSegmentStyles()
+    }
+
+    private fun stylePermAction(tv: TextView) {
+        tv.setTextColor(palette.accent)
+        tv.background = roundRect(palette.accentBg, dp(10), 0, 0)
+    }
+
+    private fun applySystemBars(bgColor: Int, lightIcons: Boolean) {
+        try {
+            window.statusBarColor = bgColor
+            window.navigationBarColor = bgColor
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val ctrl = window.insetsController
+                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                ctrl?.setSystemBarsAppearance(if (lightIcons) mask else 0, mask)
+            } else {
+                @Suppress("DEPRECATION")
+                var flags = window.decorView.systemUiVisibility
+                @Suppress("DEPRECATION")
+                flags = if (lightIcons) {
+                    flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                } else {
+                    flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+                }
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = flags
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun updateSegmentStyles() {
+        val mode = DockTheme.getMode(this)
+        styleSegment(segSystem, mode == DockTheme.MODE_SYSTEM)
+        styleSegment(segDark, mode == DockTheme.MODE_DARK)
+        styleSegment(segLight, mode == DockTheme.MODE_LIGHT)
+
+        val t9 = DockTheme.isKeyboardT9(this)
+        styleSegment(segKb26, !t9)
+        styleSegment(segKbT9, t9)
+    }
+
+    private fun styleSegment(tv: TextView, selected: Boolean) {
+        val p = palette
+        if (selected) {
+            tv.background = roundRect(p.accent, dp(8), 0, 0)
+            tv.setTextColor(0xFFFFFFFF.toInt())
+            tv.typeface = Typeface.DEFAULT_BOLD
+        } else {
+            tv.background = null
+            tv.setTextColor(p.textSecondary)
+            tv.typeface = Typeface.DEFAULT
+        }
+    }
+
+    private fun onSelectTheme(mode: String) {
+        if (DockTheme.getMode(this) == mode) return
+        DockTheme.setMode(this, mode)
+        palette = DockTheme.resolve(this)
+        applyThemeColors()
+        DockOverlayService.current()?.applyThemeAndKeyboard()
+        refresh()
+    }
+
+    private fun onSelectKeyboard(t9: Boolean) {
+        if (DockTheme.isKeyboardT9(this) == t9) return
+        DockTheme.setKeyboardT9(this, t9)
+        updateSegmentStyles()
+        DockOverlayService.current()?.applyThemeAndKeyboard()
+    }
+
+    // ------------------------------------------------------------ 状态刷新
+
+    private fun updateBlockedSummary() {
+        val n = AppFilterManager.getManualBlocked(this).size
+        val auto = if (AppFilterManager.isHideSystemHiddenEnabled(this)) "已开" else "已关"
+        tvBlockedDesc.text = "手动屏蔽 $n 个 · 自动过滤系统隐藏$auto"
+    }
 
     private fun refresh() {
-        tvRoot.text = "Root：检测中…"
-        tvRoot.setTextColor(getColor(R.color.text_secondary))
-
         val overlayOk = Settings.canDrawOverlays(this)
-        tvOverlay.text = if (overlayOk) "悬浮窗权限：已授予" else "悬浮窗权限：未授予"
-        tvOverlay.setTextColor(getColor(if (overlayOk) R.color.ok else R.color.warn))
+        updatePermRow(
+            rowOverlay,
+            ok = overlayOk,
+            detailText = if (overlayOk) "已授予" else "未授予（显示在其他应用上层）",
+            showAction = !overlayOk
+        )
 
-        // 无障碍宿主是 HyperOS 上悬浮层能不能"看得见、摸得到"的前提，
-        // 状态必须独立显示，不能和悬浮窗权限混在一起（两者互不替代）。
         val a11yOn = DockAccessibilityService.isConnected()
         val a11ySet = DockAccessibilityService.isEnabledInSettings(this)
-        tvA11y.text = when {
-            a11yOn -> "窗口宿主：已连接（TYPE_ACCESSIBILITY_OVERLAY）"
-            a11ySet -> "窗口宿主：已勾选但未连接，系统正在拉起…"
-            else -> "窗口宿主：未开启（缺它 HyperOS 会封杀悬浮层）"
-        }
-        tvA11y.setTextColor(getColor(if (a11yOn) R.color.ok else R.color.warn))
+        updatePermRow(
+            rowA11y,
+            ok = a11yOn,
+            detailText = when {
+                a11yOn -> "已连接（2032 悬浮宿主）"
+                a11ySet -> "已勾选，正在等待系统拉起…"
+                else -> "未开启（缺少它 HyperOS 会隐藏悬浮窗）"
+            },
+            showAction = !a11yOn
+        )
+
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryOk = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        updatePermRow(
+            rowBattery,
+            ok = batteryOk,
+            detailText = if (batteryOk) "已忽略电池优化" else "建议开启，防止后台被系统回收",
+            showAction = !batteryOk
+        )
 
         val running = DockOverlayService.isRunning()
         val daemonOn = if (running) DockOverlayService.touchDaemonEnabled else touchDaemonEnabled(this)
-        tvService.text = when {
-            running && daemonOn -> "悬浮层：运行中（内置底角手势 · grab+uinput）"
-            running -> "悬浮层：运行中（轻量 · 外部手势唤起）"
-            else -> "悬浮层：未启动"
+        setDotColor(serviceDot, if (running) okColor else warnColor)
+        tvServiceTitle.text = if (running) "悬浮层运行中" else "悬浮层未启动"
+        tvServiceDesc.text = when {
+            running && daemonOn -> "内置底角手势 · 空闲 0% CPU 唤醒"
+            running -> "外部手势唤起模式 · 透明背板"
+            else -> "点击下方按钮启动，支持开机自启"
         }
-        tvService.setTextColor(getColor(if (running) R.color.ok else R.color.warn))
-        btnStart.text = if (running) "4 · 重启悬浮层" else "4 · 启动悬浮层"
+        btnStart.text = if (running) "重启悬浮层" else "启动悬浮层"
+        btnStop.visibility = if (running) View.VISIBLE else View.GONE
 
         Thread({
             val root = RootShell.hasRoot()
             val daemon = RootShell.isDaemonAlive()
             val cached = RootController.cacheAgeMs()
             ui.post {
-                tvRoot.text = if (root) {
-                    "Root：已授予（uid=0）· su 常驻：${if (daemon) "已连接" else "降级 fork"}"
-                } else {
-                    "Root：未授予"
-                }
-                tvRoot.setTextColor(getColor(if (root) R.color.ok else R.color.warn))
-                if (cached < Long.MAX_VALUE) {
-                    tvService.text = tvService.text.toString().substringBefore(" · 缓存") +
-                            " · 缓存 ${cached / 1000}s"
+                updatePermRow(
+                    rowRoot,
+                    ok = root,
+                    detailText = if (root) {
+                        "已授予 · su 常驻${if (daemon) "已连接" else "待重连"}"
+                    } else {
+                        "未授予（读取最近任务与底角手势必需）"
+                    },
+                    showAction = !root
+                )
+                if (running && cached < Long.MAX_VALUE) {
+                    val base = tvServiceDesc.text.toString().substringBefore(" · 缓存")
+                    tvServiceDesc.text = "$base · 缓存 ${cached / 1000}s"
                 }
             }
         }, "hyperdock-status").start()
     }
 
-    // ------------------------------------------------------------ 授权 / 服务
+    private fun updatePermRow(row: PermRow, ok: Boolean, detailText: String, showAction: Boolean) {
+        setDotColor(row.dot, if (ok) okColor else warnColor)
+        row.detail.text = detailText
+        row.action.visibility = if (showAction) View.VISIBLE else View.GONE
+    }
+
+    private fun setDotColor(dot: View, color: Int) {
+        dot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+        }
+    }
+
+    // ------------------------------------------------------------ 授权与控制逻辑
 
     private fun requestRoot() {
-        toast("正在唤起 Root 授权弹窗，请在 Magisk 里允许")
+        toast("正在申请 Root 授权…")
         Thread({
             val ok = RootShell.requestRoot()
             ui.post {
@@ -169,9 +756,9 @@ class SettingsActivity : Activity() {
     private fun requestOverlay() {
         if (Settings.canDrawOverlays(this)) {
             toast("悬浮窗权限已授予")
+            refresh()
             return
         }
-        toast("请在下一屏打开「显示在其他应用上层」")
         try {
             startActivity(
                 Intent(
@@ -179,24 +766,15 @@ class SettingsActivity : Activity() {
                     Uri.parse("package:$packageName")
                 )
             )
-        } catch (t: Throwable) {
+        } catch (_: Throwable) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
         }
     }
 
-    /**
-     * 用 Root 直接把本服务写进 secure settings，省掉让用户去设置里翻三层菜单。
-     *
-     * <p>写的是标准 AOSP 键：{@code enabled_accessibility_services}（冒号分隔的组件全名）
-     * 和 {@code accessibility_enabled}。写完系统会通过 ContentObserver 自己拉起服务，
-     * 通常 1~3 秒内 [DockAccessibilityService.onServiceConnected] 就会被调用。
-     *
-     * <p>写完必须**回读** secure settings 验证：MIUI 的权限管理有可能静默拒写，
-     * 那就退回手动路径，绝不能让用户以为已经开好了。
-     */
     private fun enableA11y() {
         if (DockAccessibilityService.isConnected()) {
-            toast("无障碍服务已连接，无需重复开启")
+            toast("无障碍服务已连接")
+            refresh()
             return
         }
         toast("正在通过 Root 写入无障碍配置…")
@@ -212,56 +790,51 @@ class SettingsActivity : Activity() {
             }
             val w1 = RootShell.run("settings put secure enabled_accessibility_services $next")
             val w2 = RootShell.run("settings put secure accessibility_enabled 1")
-            // 回读：以系统里真实落盘的内容为准，不信命令返回值
             val landed = try {
-                android.provider.Settings.Secure.getString(
+                Settings.Secure.getString(
                     contentResolver,
-                    android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
                 ).orEmpty().contains(cn)
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 false
             }
             Log.i(TAG, "a11y write cur='$cur' next='$next' w=$w1/$w2 landed=$landed")
             ui.post {
                 if (landed) {
-                    toast("已写入，正在等待系统拉起无障碍服务…")
+                    toast("已写入，等待系统拉起无障碍宿主…")
                     for (d in longArrayOf(1_500L, 3_500L, 6_000L, 9_000L)) {
                         ui.postDelayed({ refresh() }, d)
                     }
                 } else {
-                    toast("写入被系统拒绝，请在打开的设置页里手动勾选「${getString(R.string.a11y_label)}」")
-                    openA11ySettings()
+                    toast("自动写入被拒绝，请在设置页手动开启「${getString(R.string.a11y_label)}」")
+                    try {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    } catch (t: Throwable) {
+                        toast("无法打开无障碍设置：${t.javaClass.simpleName}")
+                    }
                 }
             }
         }, "hyperdock-a11y").start()
     }
 
-    private fun openA11ySettings() {
-        try {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        } catch (t: Throwable) {
-            toast("无法打开无障碍设置：${t.javaClass.simpleName}")
-        }
-    }
-
     private fun toggleService() {
-        // 无障碍没连上时不阻止启动（窗口会降级成 2038），但必须明确告诉用户"现在多半看不见"
-        if (!DockAccessibilityService.isConnected()) {
-            toast("提示：无障碍未连接，HyperOS 可能把悬浮层整屏封杀")
-        }
         if (!Settings.canDrawOverlays(this)) {
-            toast("先点 2，授予悬浮窗权限")
+            toast("请先授予悬浮窗权限")
             requestOverlay()
             return
+        }
+        if (!DockAccessibilityService.isConnected()) {
+            toast("提示：无障碍宿主未连接，HyperOS 可能隐藏悬浮窗")
         }
         val svc = Intent(this, DockOverlayService::class.java)
         if (DockOverlayService.isRunning()) {
             stopService(svc)
             toast("正在重启悬浮层…")
+        } else {
+            toast("悬浮层已启动")
         }
         startForegroundService(svc)
         ui.postDelayed({ refresh() }, 700)
-        toast("已启动：可用 EdgeX / 桌面图标召唤 Dock")
     }
 
     private fun stopService() {
@@ -270,11 +843,11 @@ class SettingsActivity : Activity() {
         toast("悬浮层已停止")
     }
 
-    /** 快捷申请忽略电池优化（保持轻量前台服务后台常驻） */
     private fun requestIgnoreBattery() {
-        val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null && pm.isIgnoringBatteryOptimizations(packageName)) {
             toast("已忽略电池优化")
+            refresh()
             return
         }
         try {
@@ -284,96 +857,25 @@ class SettingsActivity : Activity() {
                     Uri.parse("package:$packageName")
                 )
             )
-        } catch (t: Throwable) {
+        } catch (_: Throwable) {
             try {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             } catch (e: Throwable) {
-                toast("无法打开电池优化设置：${e.javaClass.simpleName}")
+                toast("无法打开电池设置：${e.javaClass.simpleName}")
             }
         }
     }
 
-    /** 不经过角落手势，直接让 Dock 弹出来（隔离排查用） */
-    private fun showDockManually() {
-        if (!DockOverlayService.isRunning()) {
-            toast("先点 3 启动悬浮层")
-            return
+    private fun roundRect(fill: Int, radiusPx: Int, strokeColor: Int, strokeW: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = radiusPx.toFloat()
+            if (strokeW > 0 && strokeColor != 0) setStroke(strokeW, strokeColor)
         }
-        startService(
-            Intent(this, DockOverlayService::class.java)
-                .setAction(DockOverlayService.ACTION_SHOW_DOCK)
-        )
-        toast("已要求 Dock 弹出，请回桌面查看")
-        ui.postDelayed({ moveTaskToBack(true) }, 500)
-    }
-
-    // ------------------------------------------------------------ 自测
-
-    private fun testMiniWindow() {
-        appendResult("=== 小窗通道自测 ===")
-        Thread({
-            val app = firstRecent()
-            if (app == null) {
-                ui.post { appendResult("没有可用的最近任务（先开几个 App 再试）") }
-                return@Thread
-            }
-            appendResult("目标：${app.label}（${app.pkg}）taskId=${app.taskId}")
-            val t0 = System.currentTimeMillis()
-            val ok = try {
-                MiniWindow.open(app.taskId, MiniWindow.CORNER_LEFT_TOP)
-            } catch (t: Throwable) {
-                appendResult("异常：$t")
-                false
-            }
-            val ms = System.currentTimeMillis() - t0
-            appendResult("结果：${if (ok) "成功进小窗" else "失败"}（${ms}ms）")
-            appendResult("当前 freeform 任务：${MiniWindow.freeformTaskIds()}")
-        }, "hyperdock-test-mini").start()
-    }
-
-    private fun testSplit() {
-        appendResult("=== 分屏通道自测 ===")
-        Thread({
-            val app = firstRecent()
-            if (app == null) {
-                ui.post { appendResult("没有可用的最近任务") }
-                return@Thread
-            }
-            appendResult("目标：${app.label}（${app.pkg}）")
-            val t0 = System.currentTimeMillis()
-            val ok = try {
-                SplitWindow.start(this, app.pkg)
-            } catch (t: Throwable) {
-                appendResult("异常：$t")
-                false
-            }
-            val ms = System.currentTimeMillis() - t0
-            appendResult("结果：${if (ok) "已进入系统分屏" else "未进入分屏"}（${ms}ms）")
-            appendResult(SplitWindow.splitSnapshot())
-        }, "hyperdock-test-split").start()
-    }
-
-    private fun firstRecent(): RootController.RecentApp? =
-        try {
-            RootController.refresh(this, 3).firstOrNull()
-        } catch (t: Throwable) {
-            Log.e(TAG, "firstRecent failed", t)
-            null
-        }
-
-    private fun appendResult(text: String) {
-        // 自测跑在后台线程，任何 View 操作必须切回主线程
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            ui.post { appendResult(text) }
-            return
-        }
-        val cur = tvResult.text?.toString().orEmpty()
-        val base = if (cur.isBlank() || cur.startsWith("自测结果")) "" else cur
-        val next = if (base.isEmpty()) text else "$base\n$text"
-        tvResult.text = if (next.length > 4000) next.takeLast(4000) else next
-    }
 
     private fun toast(msg: String) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
 }

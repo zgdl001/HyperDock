@@ -9,6 +9,10 @@ _*.png
 _*.log
 probe-env/
 HyperDock-*.md
+v*_export.md
+PATCH_*_GUIDE.md
+*.zip
 /captures
 .externalNativeBuild
 .cxx
+HANDOVER.md
