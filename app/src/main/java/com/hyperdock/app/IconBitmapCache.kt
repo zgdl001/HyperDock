@@ -17,21 +17,18 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /**
- * 异步圆角图标位图缓存（V1.5.5 修复滑动图标丢失问题）。
- *
- * 关键修复：
- *  - 将 inFlight 从 Set 改为包名 → 回调列表映射：后台预取（onLoaded=null）进行中时，
- *    若该图标滚入视口并附带重绘回调，会自动追加回调并在解码完成后必触发重绘，彻底解决“只显示文字占位、图标丢失”问题；
- *  - 展开期上限提升至 200 张，收起后仍裁剪回 35 张（≈2.2 MB），内存紧张裁剪至 12 张（≈0.75 MB）；
- *  - 仅在包确实不存在（NameNotFoundException）时记入 missing，偶发绘制异常不再永久拉黑；
- *  - 圆角比例对齐主界面 DockBarView（14dp / 56dp = 0.25）。
+ * 异步圆角图标位图缓存（V1.6 内存均衡版）：
+ *  - 单张 128×128 ARGB_8888 ≈ 64 KB（对齐 56dp/14dp 圆角比例，兼顾清晰度与内存占用）；
+ *  - 展开滑动期上限 140 张（≈ 8.8 MB），彻底杜绝缓存淘汰抖动与丢图标；
+ *  - 收起休眠立即裁回 35 张（≈ 2.2 MB），保证下次秒出不闪；
+ *  - 系统低内存裁剪至 12 张（≈ 0.75 MB）；后台 2 线程空闲 15 秒自动回收，待机 0% CPU。
  */
 object IconBitmapCache {
 
-    private const val MAX_OPEN_ENTRIES = 200
+    private const val MAX_OPEN_ENTRIES = 140
     private const val MAX_IDLE_ENTRIES = 35
     private const val MAX_LOW_MEM_ENTRIES = 12
-    private const val ICON_BMP_PX = 144
+    private const val ICON_BMP_PX = 128
     private const val CORNER_RATIO = 14f / 56f
 
     private val cache = LruCache<String, Bitmap>(MAX_OPEN_ENTRIES)
@@ -56,11 +53,9 @@ object IconBitmapCache {
         allowCoreThreadTimeOut(true)
     }
 
-    /** O(1) 非阻塞读取，严禁在 UI 线程触发 PackageManager 解码。 */
     @JvmStatic
     fun get(pkg: String): Bitmap? = cache.get(pkg)
 
-    /** 异步加载并预烘焙圆角 Bitmap；若同包正在预取中，自动补挂 UI 刷新回调。 */
     @JvmStatic
     fun request(
         context: Context,
@@ -111,7 +106,6 @@ object IconBitmapCache {
                 } catch (_: PackageManager.NameNotFoundException) {
                     notFound = true
                 } catch (_: Throwable) {
-                    // 回退直接从 PackageManager 重新读取一次，避免复用已 mutate 的 Drawable 出错
                     try {
                         val fresh = appCtx.packageManager.getApplicationIcon(pkg)
                         bmp = renderRoundedBitmap(fresh)
@@ -145,7 +139,6 @@ object IconBitmapCache {
         }
     }
 
-    /** 后台预热前 N 个应用图标（默认 35 = 全部应用首屏 7 行），消除切入时的图标闪现。 */
     @JvmStatic
     fun prewarm(context: Context, pkgs: List<String>, limit: Int = MAX_IDLE_ENTRIES) {
         val count = pkgs.size.coerceAtMost(limit)
@@ -154,19 +147,16 @@ object IconBitmapCache {
         }
     }
 
-    /** 悬浮层收起时调用：保留首屏 35 张（≈2.2MB），释放滚动期间多加载的图标。 */
     @JvmStatic
     fun onDockHidden() {
         cache.trimToSize(MAX_IDLE_ENTRIES)
     }
 
-    /** 系统内存紧张时调用：压缩到 12 张（≈0.75MB）。 */
     @JvmStatic
     fun onTrimMemory() {
         cache.trimToSize(MAX_LOW_MEM_ENTRIES)
     }
 
-    /** 应用列表重新扫描时清空缺失标记，允许新安装/更新的应用重新加载图标。 */
     @JvmStatic
     fun clearMissing() {
         missing.clear()

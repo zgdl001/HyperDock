@@ -56,6 +56,10 @@ class TouchDaemon(private val context: Context) {
     private var stdin: OutputStream? = null
     private var worker: Thread? = null
 
+    /** 最近一次息屏/锁屏暂停状态：守护进程刚拉起 / 重启后据此立即同步下发 */
+    @Volatile
+    private var paused = false
+
     /** 看门狗：daemon 意外退出后按退避重启，最多 6 次 */
     private var restarts = 0
     private val watchdog = object : Runnable {
@@ -138,6 +142,7 @@ class TouchDaemon(private val context: Context) {
         val p = pb.start()
         proc = p
         stdin = BufferedOutputStream(p.outputStream)
+        if (paused) writeLine("PAUSE 1\n")
         absMaxX = mx
         absMaxY = my
         running.set(true)
@@ -177,12 +182,24 @@ class TouchDaemon(private val context: Context) {
     }
 
     fun sendGuard(on: Boolean, l: Float, t: Float, r: Float, b: Float) {
-        val s = stdin ?: return
         val line = if (on) {
             "GUARD ${l.toInt()} ${t.toInt()} ${r.toInt()} ${b.toInt()}\n"
         } else {
             "GUARD OFF\n"
         }
+        writeLine(line)
+    }
+
+    /** 息屏/锁屏时暂停底角触发与 GUARD（触摸纯直通），亮屏解锁后恢复。 */
+    fun sendPause(paused: Boolean) {
+        this.paused = paused
+        writeLine(if (paused) "PAUSE 1\n" else "PAUSE 0\n")
+    }
+
+    /** 与 sendGuard 同一套同步写入 stdin 逻辑；daemon 尚未拉起时仅记录暂停状态，待 launch() 补齐。 */
+    @Synchronized
+    private fun writeLine(line: String) {
+        val s = stdin ?: return
         try {
             s.write(line.toByteArray())
             s.flush()

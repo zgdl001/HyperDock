@@ -29,10 +29,10 @@ import android.widget.Toast
 import kotlin.math.roundToInt
 
 /**
- * 正式版设置页（V1.5.5）：
- *  - 纯原生零依赖实现，完整支持「跟随系统 / 深色 / 浅色」实时换肤（含状态栏与导航栏图标反色）；
- *  - 移除早期底层测试面板，权限状态智能收敛（已就绪项自动折叠为紧凑绿点，缺失项展示直达授权按钮）；
- *  - 完整保留 Root 写入无障碍（含回读验证）、悬浮层启停、内置底角手势开关、主题/键盘与屏蔽应用入口。
+ * 正式版设置页（V1.8）：
+ *  - 贴底全宽半屏抽屉，专精 5 列大图标（58dp）+ 4 整行对齐（已移除 4 列模式）；
+ *  - 2 档极简材质独立自由搭配（固色 / 磨砂玻璃）：主窗与底部悬浮按钮各自独立选择，默认均为磨砂玻璃；
+ *  - 完整保留跟随系统 / 深色 / 浅色换肤、搜索键盘切换、屏蔽与隐藏应用入口、内置底角手势及权限智能收敛。
  */
 class SettingsActivity : Activity() {
 
@@ -40,7 +40,6 @@ class SettingsActivity : Activity() {
         private const val REQ_NOTIF = 1001
         private const val TAG = "HyperDock"
 
-        /** 开关持久化键（供 DockOverlayService / BootReceiver 共用） */
         const val PREFS = "hyperdock_prefs"
         const val KEY_TOUCH_DAEMON = "touch_daemon_enabled"
 
@@ -65,33 +64,34 @@ class SettingsActivity : Activity() {
     private lateinit var tvVersionBadge: TextView
     private lateinit var tvSubtitle: TextView
 
-    // 卡片容器（用于实时换肤）
     private val cards = ArrayList<LinearLayout>()
     private val sectionTitles = ArrayList<TextView>()
     private val primaryTexts = ArrayList<TextView>()
     private val secondaryTexts = ArrayList<TextView>()
     private val dividers = ArrayList<View>()
+    private val segmentContainers = ArrayList<LinearLayout>()
 
-    // 运行总控
     private lateinit var serviceDot: View
     private lateinit var tvServiceTitle: TextView
     private lateinit var tvServiceDesc: TextView
     private lateinit var btnStart: TextView
     private lateinit var btnStop: TextView
 
-    // 权限紧凑行
     private lateinit var rowRoot: PermRow
     private lateinit var rowOverlay: PermRow
     private lateinit var rowA11y: PermRow
     private lateinit var rowBattery: PermRow
 
-    // 外观与交互
-    private lateinit var themeSegmentBar: LinearLayout
     private lateinit var segSystem: TextView
     private lateinit var segDark: TextView
     private lateinit var segLight: TextView
 
-    private lateinit var kbSegmentBar: LinearLayout
+    private val panelStyleChips = LinkedHashMap<String, TextView>()
+    private lateinit var tvPanelStyleDesc: TextView
+
+    private val buttonStyleChips = LinkedHashMap<String, TextView>()
+    private lateinit var tvButtonStyleDesc: TextView
+
     private lateinit var segKb26: TextView
     private lateinit var segKbT9: TextView
 
@@ -120,7 +120,10 @@ class SettingsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         val resolved = DockTheme.resolve(this)
-        if (resolved.isDark != palette.isDark) {
+        if (resolved.isDark != palette.isDark ||
+            resolved.panelStyle != palette.panelStyle ||
+            resolved.buttonStyle != palette.buttonStyle
+        ) {
             palette = resolved
             applyThemeColors()
         }
@@ -134,8 +137,6 @@ class SettingsActivity : Activity() {
         palette = DockTheme.resolve(this, newConfig)
         applyThemeColors()
     }
-
-    // ------------------------------------------------------------ 构建原生 UI
 
     private fun buildUi() {
         scrollView = ScrollView(this).apply {
@@ -160,7 +161,7 @@ class SettingsActivity : Activity() {
         primaryTexts.add(tvAppName)
 
         tvVersionBadge = TextView(this).apply {
-            text = "V1.5.5"
+            text = "V2.5.3"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(8), dp(3), dp(8), dp(3))
@@ -248,28 +249,42 @@ class SettingsActivity : Activity() {
         val prefCard = addCard(content, 6)
 
         // 主题模式
-        val tvThemeLabel = makeRowTitle("主题模式")
-        prefCard.addView(tvThemeLabel)
-        themeSegmentBar = makeSegmentContainer()
+        prefCard.addView(makeRowTitle("主题模式"))
+        val themeBar = makeSegmentContainer()
         segSystem = makeSegmentItem("跟随系统") { onSelectTheme(DockTheme.MODE_SYSTEM) }
         segDark = makeSegmentItem("深色") { onSelectTheme(DockTheme.MODE_DARK) }
         segLight = makeSegmentItem("浅色") { onSelectTheme(DockTheme.MODE_LIGHT) }
-        themeSegmentBar.addView(segSystem)
-        themeSegmentBar.addView(segDark)
-        themeSegmentBar.addView(segLight)
-        prefCard.addView(themeSegmentBar)
+        themeBar.addView(segSystem)
+        themeBar.addView(segDark)
+        themeBar.addView(segLight)
+        prefCard.addView(themeBar)
+
+        addDivider(prefCard)
+
+        // 主窗口材质（2 档独立选择：固色 / 磨砂玻璃）
+        prefCard.addView(makeRowTitle("主窗口材质"))
+        addStyleRow(prefCard, panelStyleChips) { style -> onSelectPanelStyle(style) }
+        tvPanelStyleDesc = makeSubHint()
+        prefCard.addView(tvPanelStyleDesc)
+
+        addDivider(prefCard)
+
+        // 内部按钮材质（搜索胶囊 / 设置圆钮，独立 3 档）
+        prefCard.addView(makeRowTitle("悬浮按钮材质（搜索 / 设置）"))
+        addStyleRow(prefCard, buttonStyleChips) { style -> onSelectButtonStyle(style) }
+        tvButtonStyleDesc = makeSubHint()
+        prefCard.addView(tvButtonStyleDesc)
 
         addDivider(prefCard)
 
         // 默认搜索键盘
-        val tvKbLabel = makeRowTitle("默认搜索键盘")
-        prefCard.addView(tvKbLabel)
-        kbSegmentBar = makeSegmentContainer()
+        prefCard.addView(makeRowTitle("默认搜索键盘"))
+        val kbBar = makeSegmentContainer()
         segKb26 = makeSegmentItem("26 键") { onSelectKeyboard(false) }
         segKbT9 = makeSegmentItem("九宫格") { onSelectKeyboard(true) }
-        kbSegmentBar.addView(segKb26)
-        kbSegmentBar.addView(segKbT9)
-        prefCard.addView(kbSegmentBar)
+        kbBar.addView(segKb26)
+        kbBar.addView(segKbT9)
+        prefCard.addView(kbBar)
 
         addDivider(prefCard)
 
@@ -333,7 +348,7 @@ class SettingsActivity : Activity() {
         }
         primaryTexts.add(tvTouchTitle)
         val tvTouchDesc = TextView(this).apply {
-            text = "默认开启：左右下角斜滑秒弹（空闲 0% CPU）；关闭后改由外部手势唤起"
+            text = "默认开启：左右下角斜滑秒弹（空闲 0% CPU，锁屏自动暂停不挡相机）；关闭后改由外部手势唤起"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -396,6 +411,30 @@ class SettingsActivity : Activity() {
         setContentView(scrollView)
     }
 
+    /** 构建单行 3 档材质选择器：固色 / 磨砂玻璃 */
+    private fun addStyleRow(
+        parent: LinearLayout,
+        targetMap: MutableMap<String, TextView>,
+        onSelect: (String) -> Unit
+    ) {
+        val row = makeSegmentContainer(topMarginDp = 8)
+        for (st in DockTheme.ALL_STYLES) {
+            val item = makeSegmentItem(DockTheme.styleDisplayName(st)) { onSelect(st) }
+            targetMap[st] = item
+            row.addView(item)
+        }
+        parent.addView(row)
+    }
+
+    private fun makeSubHint(): TextView =
+        TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }.also { secondaryTexts.add(it) }
+
     private fun addSectionTitle(parent: LinearLayout, title: String) {
         val tv = TextView(this).apply {
             text = title
@@ -454,21 +493,21 @@ class SettingsActivity : Activity() {
         return tv
     }
 
-    private fun makeSegmentContainer(): LinearLayout =
+    private fun makeSegmentContainer(topMarginDp: Int = 8): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(3), dp(3), dp(3), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(38)
-            ).apply { topMargin = dp(8) }
-        }
+                dp(36)
+            ).apply { topMargin = dp(topMarginDp) }
+        }.also { segmentContainers.add(it) }
 
     private fun makeSegmentItem(label: String, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             setOnClickListener { onClick() }
         }
@@ -542,13 +581,12 @@ class SettingsActivity : Activity() {
         return PermRow(dot, title, detail, action)
     }
 
-    // ------------------------------------------------------------ 主题实时换肤
-
     private fun applyThemeColors() {
         val p = palette
         val pageBg = if (p.isDark) 0xFF0E111A.toInt() else 0xFFF2F4F8.toInt()
         val cardBg = if (p.isDark) 0xFF171B26.toInt() else 0xFFFFFFFF.toInt()
         val segBg = if (p.isDark) 0xFF0F131D.toInt() else 0xFFE9ECF2.toInt()
+        val cardStroke = if (p.isDark) 0x24FFFFFF else 0x1A000000
         okColor = if (p.isDark) 0xFF34D399.toInt() else 0xFF16A34A.toInt()
         warnColor = if (p.isDark) 0xFFFBBF24.toInt() else 0xFFD97706.toInt()
 
@@ -556,7 +594,7 @@ class SettingsActivity : Activity() {
         applySystemBars(pageBg, !p.isDark)
 
         for (c in cards) {
-            c.background = roundRect(cardBg, dp(16), p.panelStroke, 1)
+            c.background = roundRect(cardBg, dp(16), cardStroke, 1)
         }
         for (tv in sectionTitles) tv.setTextColor(p.textMuted)
         for (tv in primaryTexts) tv.setTextColor(p.textPrimary)
@@ -570,10 +608,11 @@ class SettingsActivity : Activity() {
         btnStart.background = roundRect(p.accent, dp(12), 0, 0)
 
         btnStop.setTextColor(p.textPrimary)
-        btnStop.background = roundRect(segBg, dp(12), p.panelStroke, 1)
+        btnStop.background = roundRect(segBg, dp(12), cardStroke, 1)
 
-        themeSegmentBar.background = roundRect(segBg, dp(10), 0, 0)
-        kbSegmentBar.background = roundRect(segBg, dp(10), 0, 0)
+        for (bar in segmentContainers) {
+            bar.background = roundRect(segBg, dp(10), 0, 0)
+        }
 
         stylePermAction(rowRoot.action)
         stylePermAction(rowOverlay.action)
@@ -619,6 +658,24 @@ class SettingsActivity : Activity() {
         styleSegment(segDark, mode == DockTheme.MODE_DARK)
         styleSegment(segLight, mode == DockTheme.MODE_LIGHT)
 
+        val pStyle = DockTheme.getPanelStyle(this)
+        for ((st, tv) in panelStyleChips) {
+            styleSegment(tv, st == pStyle)
+        }
+        tvPanelStyleDesc.text = when (pStyle) {
+            DockTheme.STYLE_SOLID -> "固色：100% 不透明纯色底，零模糊零折射，极致省电"
+            else -> "磨砂玻璃（默认）：blur=50(175px) 实时硬件模糊 + 10% 轻雾透底 + 22% 顶边高光"
+        }
+
+        val bStyle = DockTheme.getButtonStyle(this)
+        for ((st, tv) in buttonStyleChips) {
+            styleSegment(tv, st == bStyle)
+        }
+        tvButtonStyleDesc.text = when (bStyle) {
+            DockTheme.STYLE_SOLID -> "悬浮搜索胶囊与设置圆钮采用 100% 不透明纯色，对比最醒目"
+            else -> "悬浮按钮启用磨砂玻璃：blur=31 + 0% 纯净透底 + 155% 饱和度 + 0.6dp 边缘微色散 + 12% 轻高光边"
+        }
+
         val t9 = DockTheme.isKeyboardT9(this)
         styleSegment(segKb26, !t9)
         styleSegment(segKbT9, t9)
@@ -646,14 +703,28 @@ class SettingsActivity : Activity() {
         refresh()
     }
 
+    private fun onSelectPanelStyle(style: String) {
+        if (DockTheme.getPanelStyle(this) == style) return
+        DockTheme.setPanelStyle(this, style)
+        palette = DockTheme.resolve(this)
+        updateSegmentStyles()
+        DockOverlayService.current()?.applyThemeAndKeyboard()
+    }
+
+    private fun onSelectButtonStyle(style: String) {
+        if (DockTheme.getButtonStyle(this) == style) return
+        DockTheme.setButtonStyle(this, style)
+        palette = DockTheme.resolve(this)
+        updateSegmentStyles()
+        DockOverlayService.current()?.applyThemeAndKeyboard()
+    }
+
     private fun onSelectKeyboard(t9: Boolean) {
         if (DockTheme.isKeyboardT9(this) == t9) return
         DockTheme.setKeyboardT9(this, t9)
         updateSegmentStyles()
         DockOverlayService.current()?.applyThemeAndKeyboard()
     }
-
-    // ------------------------------------------------------------ 状态刷新
 
     private fun updateBlockedSummary() {
         val n = AppFilterManager.getManualBlocked(this).size
@@ -739,8 +810,6 @@ class SettingsActivity : Activity() {
             setColor(color)
         }
     }
-
-    // ------------------------------------------------------------ 授权与控制逻辑
 
     private fun requestRoot() {
         toast("正在申请 Root 授权…")

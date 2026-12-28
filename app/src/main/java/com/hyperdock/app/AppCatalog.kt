@@ -12,13 +12,10 @@ import android.util.Log
 import java.util.Locale
 
 /**
- * 全机可启动应用轻量索引 + UsageStatsManager 三级排序 + 零依赖拼音/T9 搜索 + 应用屏蔽/隐藏过滤。
+ * 全机可启动应用轻量索引 + UsageStatsManager 三级排序 + 零依赖拼音/T9 搜索 + 过滤管理（V1.6）。
  *
- * 内存策略：只常驻纯文本元数据，不解码/不持有全机图标（图标交由 IconBitmapCache 异步加载）。
- * 排序规则（不按 A–Z）：
- *   1) 最近任务（recents，沿用 RootController 顺序）
- *   2) 常用应用（近 7 天前后台切换次数降序；无事件则降级近 30 天使用时长）
- *   3) 其余可启动应用（按 lastTimeUsed 降序 → lastUpdateTime 降序 → firstInstallTime 降序）
+ * V1.6 增量改进：拼音 / 首字母 / T9 搜索自动容错空格（英文原名仍支持带空格精确匹配），
+ * 防止在 4 行微信比例键盘上误触空格键导致搜不到中文应用。
  */
 object AppCatalog {
 
@@ -71,12 +68,8 @@ object AppCatalog {
         lastUsageAt = 0L
     }
 
-    /** 供屏蔽管理页展示全量可启动应用（不经过过滤，方便查看并取消屏蔽）。 */
     fun allLaunchableEntries(): List<Entry> = entries
 
-    /**
-     * 后台线程调用：按需扫描全机可启动应用、刷新系统隐藏清单与使用频次（加锁防并发重复扫描）。
-     */
     @Synchronized
     fun refreshIfNeeded(context: Context, force: Boolean = false) {
         AppFilterManager.init(context)
@@ -247,9 +240,6 @@ object AppCatalog {
         return UsageRank(counts, totalFg, lastUsed)
     }
 
-    /**
-     * 生成「最近 → 常用 → 其余」有序列表（已自动剔除屏蔽与系统隐藏应用）。
-     */
     fun orderedApps(recents: List<RootController.RecentApp>): List<RootController.RecentApp> {
         val snap = entries
         val rank = usageRank
@@ -303,9 +293,6 @@ object AppCatalog {
         return out
     }
 
-    /**
-     * 实时搜索（自动剔除已屏蔽与系统隐藏应用）。
-     */
     fun search(
         query: String,
         t9Mode: Boolean,
@@ -313,20 +300,22 @@ object AppCatalog {
     ): List<RootController.RecentApp> {
         val q = query.trim().lowercase(Locale.ROOT)
         if (q.isEmpty()) return recents.filter { !AppFilterManager.isFiltered(it.pkg) }
+        val qCompact = q.replace(" ", "")
+        if (qCompact.isEmpty()) return recents.filter { !AppFilterManager.isFiltered(it.pkg) }
 
         val ordered = orderedApps(recents)
         val snap = entries
         val byPkg = HashMap<String, Entry>(snap.size)
         for (e in snap) byPkg[e.pkg] = e
 
-        val isDigitsOnly = q.all { it in '0'..'9' }
+        val isDigitsOnly = qCompact.all { it in '0'..'9' }
         val scored = ArrayList<Pair<Int, RootController.RecentApp>>()
 
         for (app in ordered) {
             if (AppFilterManager.isFiltered(app.pkg)) continue
             val e = byPkg[app.pkg]
             val score = if (e != null) {
-                matchScore(e, q, t9Mode && isDigitsOnly)
+                matchScore(e, q, qCompact, t9Mode && isDigitsOnly)
             } else {
                 val l = app.label.lowercase(Locale.ROOT)
                 when {
@@ -342,25 +331,25 @@ object AppCatalog {
         return scored.map { it.second }
     }
 
-    private fun matchScore(e: Entry, q: String, asT9: Boolean): Int {
+    private fun matchScore(e: Entry, q: String, qCompact: String, asT9: Boolean): Int {
         if (asT9) {
             return when {
-                e.t9Initials.startsWith(q) -> 0
-                e.t9Full.startsWith(q) -> 1
-                e.t9Initials.contains(q) -> 2
-                e.t9Full.contains(q) -> 3
+                e.t9Initials.startsWith(qCompact) -> 0
+                e.t9Full.startsWith(qCompact) -> 1
+                e.t9Initials.contains(qCompact) -> 2
+                e.t9Full.contains(qCompact) -> 3
                 e.labelLower.contains(q) -> 4
                 else -> -1
             }
         }
         return when {
             e.labelLower.startsWith(q) -> 0
-            e.pinyinInitials.startsWith(q) -> 1
-            e.pinyinFull.startsWith(q) -> 2
+            e.pinyinInitials.startsWith(qCompact) -> 1
+            e.pinyinFull.startsWith(qCompact) -> 2
             e.labelLower.contains(q) -> 3
-            e.pinyinInitials.contains(q) -> 4
-            e.pinyinFull.contains(q) -> 5
-            e.pkg.lowercase(Locale.ROOT).contains(q) -> 6
+            e.pinyinInitials.contains(qCompact) -> 4
+            e.pinyinFull.contains(qCompact) -> 5
+            e.pkg.lowercase(Locale.ROOT).contains(qCompact) -> 6
             else -> -1
         }
     }

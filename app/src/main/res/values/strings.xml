@@ -4,19 +4,19 @@
     <string name="settings_label">HyperDock 设置</string>
     <string name="shortcut_settings_short">HyperDock 设置</string>
     <string name="shortcut_settings_long">打开 HyperDock 设置页</string>
-    <string name="subtitle">底部快切 · 全量搜索 · 拖拽分屏 / 原生小窗</string>
+    <string name="subtitle">全屏铺底抽屉 · 固色 / 磨砂玻璃 · 5 列大图标 · 等距对称键盘</string>
     <string name="blocked_title">屏蔽与隐藏应用</string>
     <string name="blocked_desc_default">手动屏蔽 0 个 · 自动过滤系统隐藏已开</string>
     <string name="btn_blocked_apps">管理屏蔽与隐藏应用</string>
     <string name="a11y_label">HyperDock 悬浮窗口</string>
-    <string name="a11y_desc">仅用于提供 2032 系统级悬浮窗口层（绕过 HyperOS 隐藏第三方悬浮窗限制）并监听应用切换事件以静默预刷新最近任务。不读取屏幕内容，不模拟任何点击操作。</string>
+    <string name="a11y_desc">提供 2032 系统级悬浮窗口层并监听应用切换以静默预刷新最近任务。仅当主抽屉选择「玻璃」时在呼出瞬间执行一次零拷贝截屏以驱动 AGSL 光学折射；不上传、不存储屏幕内容。</string>
     <string name="touch_daemon_title">内置底角手势</string>
-    <string name="hint">· 呼出：从屏幕左下角或右下角斜上滑呼出 Dock；点空白或 8 秒无操作自动收起
-· 底栏：左圆展开全部应用（按最近 → 常用 → 其余排序），中胶囊全宽拼音 / T9 搜索，右圆进设置
+    <string name="hint">· 呼出：从屏幕左下角或右下角斜上滑呼出全屏铺底抽屉（5 列 58dp 大图标，悬浮液态玻璃底栏，底部安全区不挡手势）；点空白收起
+· 三档材质：主抽屉与悬浮按钮独立切换「固色 / 磨砂（默认）/ 玻璃」
 · 轻点图标：全屏秒切应用
 · 长按约 0.2 秒拖出：
 　- 屏幕上方 0–35%：目标应用放入上半屏
 　- 屏幕中部 35–68%：澎湃原生小窗打开
 　- 屏幕下方 68–90%：目标应用放入下半屏
-　- 拖回原卡片（或全部应用/搜索态最底 10% 区域）：取消操作</string>
+　- 屏幕最底 90–100% 横条：取消操作</string>
 </resources>

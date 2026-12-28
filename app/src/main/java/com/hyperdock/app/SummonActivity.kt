@@ -1,8 +1,11 @@
 package com.hyperdock.app
 
 import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 
@@ -28,6 +31,15 @@ class SummonActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // V1.6：锁屏 / 息屏期间彻底禁止呼出（不派发 toggle、不拉起服务）
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (keyguard?.isKeyguardLocked == true || power?.isInteractive == false) {
+            Log.i(TAG, "summon ignored: keyguard=${keyguard?.isKeyguardLocked} interactive=${power?.isInteractive}")
+            finish()
+            return
+        }
 
         // 服务已在运行：主线程直接派发 toggle（不碰 su，极速路径）
         if (DockOverlayService.isRunning()) {

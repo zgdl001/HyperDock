@@ -218,7 +218,7 @@ object RootController {
     }
 
     private fun startWithReorder(comp: String, pkg: String, waitMs: Long): Boolean {
-        val out = exec("am start -n $comp --activity-reorder-to-front")
+        val out = exec("am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n $comp --activity-reorder-to-front -f 0x10200000")
         val bad = out.contains("Error", true) ||
                 out.contains("Unknown option", true) ||
                 out.contains("Exception", true) ||

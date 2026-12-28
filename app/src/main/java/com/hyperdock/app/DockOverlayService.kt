@@ -3,12 +3,16 @@ package com.hyperdock.app
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -17,33 +21,27 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
+import android.view.animation.PathInterpolator
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
- * 悬浮层主服务（V1.5.2 · 三态面板 NORMAL / ALL_APPS / SEARCH + 固定窗口可扩展宿主 ExpandablePanelHost + 图标位图缓存 + 应用屏蔽过滤）。
+ * 悬浮层主服务（V2.0 · 全屏铺底 + 小白条安全区 + 实时 RenderNode blur/sat/AGSL 液态玻璃浮标 + 图标位图缓存）。
  *
- * <p>生命周期状态机：{@code HIDDEN → SHOWN → DRAGGING → HIDDEN}；
- * SHOWN 期间由 {@code panelMode} 决定当前面板：
- * <ul>
- *   <li>NORMAL：panelHost 内 dockBar 可见 + actionBar（allAppsActive=false）；</li>
- *   <li>ALL_APPS：同一 panelHost 内 dockBar 隐藏 + allAppsView 可见 + actionBar（allAppsActive=true）；</li>
- *   <li>SEARCH：全宽底部 searchPanel，卸载 panelHost。</li>
- * </ul>
- * NORMAL ↔ ALL_APPS 只切内部可见性与高度动画、不重建窗口、不触发 WindowManager 重新测量，底部三钮纹丝不动；
+ * 生命周期状态机：HIDDEN → SHOWN → DRAGGING → HIDDEN；
+ * 彻底移除 FLAG_BLUR_BEHIND 全屏虚化，所有模糊严格收敛于卡片与独立按钮圆角内部；
  * 所有悬浮窗仅在 SHOWN / DRAGGING 期间按需挂载，收起后全部 removeViewImmediate，空闲窗口数为 0。
  */
 class DockOverlayService : Service(),
-    DockBarView.Listener,
-    BottomActionBarView.Listener,
-    AllAppsView.Listener,
+    MainDockPanelView.Listener,
     SearchPanelView.Listener {
 
     companion object {
@@ -57,22 +55,19 @@ class DockOverlayService : Service(),
         /** 外部唤起（点击图标 / EdgeX 等第三方手势软件）：未显示则弹出，已显示则收起 */
         const val ACTION_TOGGLE_DOCK = "com.hyperdock.action.TOGGLE_DOCK"
 
-        /** 呼出后无操作自动收起 */
-        private const val AUTO_HIDE_MS = 8_000L
+        /** 无操作自动收起时长（60 秒，任意交互自动重置，拖拽期间暂停） */
+        private const val AUTO_HIDE_MS = 60_000L
 
         /** 缓存超过这个年龄，呼出时立刻补刷新 */
         private const val STALE_MS = 2_500L
 
-        /** panelHost 窗口距屏幕底部的偏移（底栏 actionBar 落点） */
-        private const val PANEL_HOST_Y_DP = 24
+        /** 贴底全宽半屏抽屉底边留白（0 = 齐平贴底） */
+        private const val MAIN_PANEL_Y_DP = 0
 
-        /** Dock / AllApps 卡片距屏幕底部的设计落点（用于计算 allAppsView 最大高度） */
-        private const val DOCK_SHOWN_Y_DP = 84
+        /** 搜索面板未测量前的预期高度 */
+        private const val SEARCH_PANEL_H_DP = 406
 
-        /** 搜索面板未测量前的预期高度：86 + 44 + 196 + 24 dp */
-        private const val SEARCH_PANEL_H_DP = 350
-
-        /** 后台静默预热的图标数量（= 全部应用首屏 7 行 × 5 列） */
+        /** 后台静默预热的图标数量 */
         private const val ICON_PREWARM_COUNT = 35
 
         /** 启动后延迟预热图标的毫秒数 */
@@ -87,11 +82,9 @@ class DockOverlayService : Service(),
         @Volatile
         private var runningFlag = false
 
-        /** 当前存活的实例，无障碍宿主变化时用它重建窗口 */
         @Volatile
         private var hostListener: DockOverlayService? = null
 
-        /** 全局是否启用内置底角手势（V1.3 恢复默认 true：自带底角手势为主力，外部手势备用） */
         @Volatile
         var touchDaemonEnabled = true
 
@@ -113,7 +106,6 @@ class DockOverlayService : Service(),
             svc.ui.post { svc.schedulePreRefresh(pkg) }
         }
 
-        /** 屏蔽名单 / 系统隐藏过滤变更后：后台重拉最近任务并同步刷新各面板（含显示态）。 */
         @JvmStatic
         fun onFilterChanged() {
             val svc = hostListener ?: return
@@ -123,31 +115,24 @@ class DockOverlayService : Service(),
 
     private enum class State { HIDDEN, SHOWN, DRAGGING }
 
-    private enum class Mode { NORMAL, ALL_APPS, SEARCH }
+    private enum class Mode { MAIN, SEARCH }
 
     private lateinit var wm: WindowManager
     private val ui = Handler(Looper.getMainLooper())
     private var io: ExecutorService? = null
 
-    /** 真正用来挂窗口的 WindowManager（2032 无障碍宿主优先，退回服务自身 2038） */
     private var activeWm: WindowManager? = null
-
     private fun win(): WindowManager = activeWm ?: wm
 
     private var touchDaemon: TouchDaemon? = null
 
-    /** NORMAL / ALL_APPS 共用单窗口容器：固定窗口尺寸的可扩展面板宿主 */
-    private var panelHost: ExpandablePanelHost? = null
-    private var panelHostLp: WindowManager.LayoutParams? = null
-    private var panelHostAttached = false
+    private var mainPanel: MainDockPanelView? = null
+    private var mainPanelLp: WindowManager.LayoutParams? = null
+    private var mainPanelAttached = false
 
-    private var dockBar: DockBarView? = null
-    private var actionBar: BottomActionBarView? = null
-    private var allAppsView: AllAppsView? = null
     private var searchPanel: SearchPanelView? = null
-
-    private var searchAttached = false
     private var searchLp: WindowManager.LayoutParams? = null
+    private var searchAttached = false
 
     private var preview: DragPreviewView? = null
     private var backdrop: View? = null
@@ -155,37 +140,65 @@ class DockOverlayService : Service(),
     @Volatile
     private var state = State.HIDDEN
 
-    /** 当前 SHOWN 期间显示的面板类型 */
-    private var panelMode = Mode.NORMAL
-
-    /** 无障碍宿主是否已初始化（attachAll 只需做一次） */
+    private var panelMode = Mode.MAIN
+    private var currentPalette: DockTheme.Palette = DockTheme.DARK
     private var hostReady = false
-
-    /** 本次显示周期由谁负责「点空白收起」：true=hd_touchd GUARD，false=透明点击背板（二选一） */
     private var showUseGuard = false
-
-    /** 面板窗口此刻是否在屏幕内（与拖拽期间 alpha=0 但窗口保留在屏内区分） */
     private var windowOnScreen = false
-
     private var draggedApp: RootController.RecentApp? = null
 
     private val refreshing = AtomicBoolean(false)
+    private var summonSeq = 0
+    private var lastAutoIsDark: Boolean? = null
     private var animator: ValueAnimator? = null
     private val guardRect = Rect()
+    private val tmpLoc = IntArray(2)
+    private val enterInterpolator = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
+    private var screenReceiver: BroadcastReceiver? = null
 
     // ---------------------------------------------------------------- 生命周期
 
     override fun onCreate() {
         super.onCreate()
-        // V1.5.2：尽早初始化应用屏蔽/系统隐藏过滤（前台查询 O(1) 内存命中）
         AppFilterManager.init(this)
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         io = Executors.newSingleThreadExecutor { r -> Thread(r, "hyperdock-io") }
-        // 恢复设置页开关（默认开启内置底角手势）
         touchDaemonEnabled = SettingsActivity.touchDaemonEnabled(this)
-        // 预热：先把最近任务缓存填好，第一次呼出不用等 su
+
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            val rec = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    when (intent?.action) {
+                        Intent.ACTION_SCREEN_OFF -> {
+                            Log.i(TAG, "screen off: hideDock + pause hd_touchd")
+                            hideDock()
+                            touchDaemon?.sendPause(true)
+                        }
+                        Intent.ACTION_USER_PRESENT -> {
+                            Log.i(TAG, "user present: resume hd_touchd")
+                            touchDaemon?.sendPause(false)
+                        }
+                        Intent.ACTION_SCREEN_ON -> {
+                            if (!isLockedOrScreenOff()) {
+                                Log.i(TAG, "screen on (no keyguard): resume hd_touchd")
+                                touchDaemon?.sendPause(false)
+                            }
+                        }
+                    }
+                }
+            }
+            screenReceiver = rec
+            registerReceiver(rec, filter)
+        } catch (t: Throwable) {
+            Log.w(TAG, "register screen receiver failed: ${t.javaClass.simpleName}")
+        }
+
         io?.execute { warmUp() }
-        // V1.5.1：延迟 1.5s 后台静默预热「全部应用」首屏 35 个图标，消除首次切入的图标闪现
         ui.postDelayed({
             val exec = io ?: return@postDelayed
             exec.execute {
@@ -212,11 +225,23 @@ class DockOverlayService : Service(),
         when (intent?.action) {
             ACTION_SHOW_DOCK -> {
                 Log.i(TAG, "manual show via intent")
-                ui.postDelayed({ showDock() }, 400)
+                ui.postDelayed({
+                    if (isLockedOrScreenOff()) {
+                        Log.i(TAG, "show intent ignored: locked or screen off")
+                        hideDock()
+                    } else {
+                        showDock()
+                    }
+                }, 400)
             }
             ACTION_TOGGLE_DOCK -> {
                 Log.i(TAG, "toggle via intent (external summon)")
                 ui.post {
+                    if (isLockedOrScreenOff()) {
+                        Log.i(TAG, "toggle intent ignored: locked or screen off")
+                        hideDock()
+                        return@post
+                    }
                     when (state) {
                         State.SHOWN -> hideDock()
                         State.HIDDEN -> showDock()
@@ -231,9 +256,16 @@ class DockOverlayService : Service(),
     override fun onDestroy() {
         runningFlag = false
         hostListener = null
+        screenReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Throwable) {
+            }
+        }
+        screenReceiver = null
         ui.removeCallbacksAndMessages(null)
         detachAll()
-        // 守护进程要先断：关 stdin 触发 EOF，daemon 立即释放 grab、销毁 uinput
+        LiquidGlassEngine.releaseBackdrop()
         val d = touchDaemon
         touchDaemon = null
         d?.stop()
@@ -245,19 +277,15 @@ class DockOverlayService : Service(),
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // 先保留横屏隐藏逻辑，再把新主题同步到各 View
         if (state != State.HIDDEN) hideDock()
         val p = DockTheme.resolve(this, newConfig)
-        panelHost?.palette = p
-        dockBar?.palette = p
-        actionBar?.palette = p
-        allAppsView?.palette = p
+        currentPalette = p
+        mainPanel?.palette = p
         searchPanel?.palette = p
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // 系统内存紧张：图标缓存裁剪到 12 张（≈0.75MB）
         IconBitmapCache.onTrimMemory()
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             RootController.trimMemory()
@@ -269,12 +297,10 @@ class DockOverlayService : Service(),
             val t0 = System.currentTimeMillis()
             val list = RootController.refresh(this, 60)
             Log.i(TAG, "warmUp ok: ${list.size} apps in ${System.currentTimeMillis() - t0}ms")
-            // 探测分屏重载签名（仅反射枚举，不调用）
             try {
                 SplitWindow.probe()
             } catch (_: Throwable) {
             }
-            // 预热全机应用目录（纯文本索引，不缓存图标）
             try {
                 AppCatalog.refreshIfNeeded(this)
             } catch (_: Throwable) {
@@ -303,7 +329,7 @@ class DockOverlayService : Service(),
 
         val n = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("HyperDock 运行中")
-            .setContentText("轻量常驻 · 外部手势 / 桌面图标唤起 Dock")
+            .setContentText("轻量常驻 · 底角手势 / 外部手势唤起 Dock")
             .setSmallIcon(R.drawable.ic_stat_dock)
             .setOngoing(true)
             .setShowWhen(false)
@@ -313,14 +339,13 @@ class DockOverlayService : Service(),
         startForeground(NOTIF_ID, n)
     }
 
-    // ---------------------------------------------------------------- 挂载
+    // ---------------------------------------------------------------- 挂载与卸载
 
     private fun attachAll() {
         activeWm = DockAccessibilityService.overlayWindowManager() ?: wm
         hostReady = true
         Log.i(TAG, "attachAll with wm=${if (activeWm === wm) "app" else "a11y-overlay"}")
         startTouchDaemon()
-        // panelHost / SearchPanel / DragPreviewView / 透明点击背板均按需挂载、用完立即卸载
     }
 
     private fun rebuildWindows() {
@@ -372,22 +397,34 @@ class DockOverlayService : Service(),
         ).apply {
             this.gravity = gravity
             windowAnimations = 0
+            GlassBlurHelper.clearWindowBlur(this)
         }
 
-    /** 不用 FLAG_WATCH_OUTSIDE_TOUCH：实测它会吞掉同屏其它触摸。 */
+    /**
+     * 不用 FLAG_WATCH_OUTSIDE_TOUCH（会吞掉同屏其它触摸）；
+     * V2.0 采用「全屏铺底 + 小白条安全区」：恢复 FLAG_LAYOUT_NO_LIMITS 与 y=0 让模糊底板直达屏幕最底端，
+     * 消除底部黑条/断层；控件避开底部安全区并在面板内绘制精致手势小白条提示。
+     */
     private fun panelFlags(): Int =
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
-    private fun newPanelHostLp(): WindowManager.LayoutParams =
+    private fun applyPanelBottomAnchor(lp: WindowManager.LayoutParams) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            lp.fitInsetsTypes = 0
+        }
+        lp.y = 0
+    }
+
+    private fun newMainPanelLp(): WindowManager.LayoutParams =
         lpOf(
+            WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            Gravity.BOTTOM,
             panelFlags()
-        )
+        ).also { applyPanelBottomAnchor(it) }
 
     private fun newSearchLp(): WindowManager.LayoutParams =
         lpOf(
@@ -395,15 +432,7 @@ class DockOverlayService : Service(),
             WindowManager.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM,
             panelFlags()
-        )
-
-    private fun relayout(name: String, v: View, lp: WindowManager.LayoutParams) {
-        try {
-            win().updateViewLayout(v, lp)
-        } catch (t: Throwable) {
-            Log.w(TAG, "updateViewLayout($name) failed: ${t.javaClass.simpleName}")
-        }
-    }
+        ).also { applyPanelBottomAnchor(it) }
 
     private fun detachView(name: String, v: View?) {
         if (v == null) return
@@ -414,21 +443,22 @@ class DockOverlayService : Service(),
         }
     }
 
-    private fun removePanelHost() {
-        val host = panelHost
-        if (host != null) {
-            host.cancelAnimator()
-            if (panelHostAttached) {
-                detachView("panel-host", host)
+    private fun removeMainPanel() {
+        val mp = mainPanel
+        if (mp != null) {
+            mp.animate().cancel()
+            mp.setBlurSuppressed(false)
+            if (mainPanelAttached) {
+                detachView("main-panel", mp)
             }
-            host.alpha = 1f
-            host.translationY = 0f
-            host.resetToNormalImmediate()
+            mp.alpha = 1f
+            mp.translationY = 0f
         }
-        panelHostAttached = false
+        mainPanelAttached = false
     }
 
     private fun removeSearchPanel() {
+        searchPanel?.animate()?.cancel()
         detachView("search-panel", searchPanel)
         searchPanel = null
         searchLp = null
@@ -436,23 +466,19 @@ class DockOverlayService : Service(),
     }
 
     private fun detachAllPanels() {
-        removePanelHost()
+        removeMainPanel()
         removeSearchPanel()
-        panelMode = Mode.NORMAL
-        // 收起后把图标缓存从峰值 120 张裁剪回 35 张（≈2.2MB），保留首屏预热
+        panelMode = Mode.MAIN
         IconBitmapCache.onDockHidden()
     }
 
     private fun attachedViews(): List<View> {
         val out = ArrayList<View>(2)
-        if (panelHostAttached) panelHost?.let { out.add(it) }
+        if (mainPanelAttached) mainPanel?.let { out.add(it) }
         if (searchAttached) searchPanel?.let { out.add(it) }
         return out
     }
 
-    /**
-     * 内置底角触发 —— EVIOCGRAB + uinput 原生守护进程（默认开启）。
-     */
     private fun startTouchDaemon() {
         if (!touchDaemonEnabled) {
             cleanupTouchDaemon()
@@ -461,7 +487,6 @@ class DockOverlayService : Service(),
         }
         val cur = touchDaemon
         if (cur != null) {
-            // 已在运行 / 正在启动：直接复用，避免出现两个实例互相 pkill + 看门狗互斗
             if (cur.isRunning() || cur.isStarting()) return
             cur.stop()
             touchDaemon = null
@@ -482,10 +507,10 @@ class DockOverlayService : Service(),
         } catch (t: Throwable) {
             Log.e(TAG, "hd_touchd start failed: ${t.javaClass.simpleName}: ${t.message}")
         }
+        d.sendPause(isLockedOrScreenOff())
         Log.i(TAG, "hd_touchd started (grab+uinput native daemon)")
     }
 
-    /** 彻底停止并清理 hd_touchd（关闭内置手势 / 服务进入轻量模式时） */
     private fun cleanupTouchDaemon() {
         val d = touchDaemon
         touchDaemon = null
@@ -502,7 +527,6 @@ class DockOverlayService : Service(),
         }
     }
 
-    /** 设置页开关切换后调用：开则拉起 daemon，关则停止并释放 grab。 */
     fun applyTouchDaemonEnabled(enabled: Boolean) {
         touchDaemonEnabled = enabled
         if (enabled) {
@@ -513,14 +537,15 @@ class DockOverlayService : Service(),
         }
     }
 
-    /** 设置页切换主题 / 默认键盘后调用：同步刷新所有在屏 View */
+    /** 设置页切换主题 / 材质 / 列数 / 键盘后立即同步刷新在屏面板 */
     fun applyThemeAndKeyboard() {
         val p = DockTheme.resolve(this)
-        panelHost?.palette = p
-        dockBar?.palette = p
-        actionBar?.palette = p
-        allAppsView?.palette = p
+        currentPalette = p
+        mainPanel?.palette = p
         searchPanel?.palette = p
+        if (state == State.SHOWN && mainPanelAttached) {
+            mainPanel?.post { syncDockGuard() }
+        }
         val sp = searchPanel
         if (sp != null) {
             sp.t9Mode = DockTheme.isKeyboardT9(this)
@@ -539,10 +564,10 @@ class DockOverlayService : Service(),
             WindowManager.LayoutParams.MATCH_PARENT,
             Gravity.TOP or Gravity.START,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         )
         addWindow("drag-preview", pv, lp)
     }
@@ -591,29 +616,22 @@ class DockOverlayService : Service(),
         showDock()
     }
 
-    /** 点面板之外的空白：收起（仅内置手势开启时由 GUARD 触发；否则由背板负责）。 */
     private fun onOutsideTap() {
         if (state == State.SHOWN) {
             Log.i(TAG, "dismiss by blank tap (guard)")
             hideDock()
             return
         }
-        // V1.5.3 自愈兜底：已收起 / 拖拽中 / 无任何可见面板却收到 BLANK_TAP 时，强制补发 GUARD OFF，轻点一次即可解锁触控
         if (state == State.HIDDEN || state == State.DRAGGING || attachedViews().isEmpty()) {
             Log.w(TAG, "BLANK_TAP self-heal: state=$state attached=${attachedViews().size}, force GUARD OFF")
             clearGuard()
         }
     }
 
-    /** 无条件向 hd_touchd 下发 GUARD OFF（幂等，不受任何状态提前 return 阻断）。 */
     private fun clearGuard() {
         touchDaemon?.sendGuard(false, 0f, 0f, 0f, 0f)
     }
 
-    /**
-     * 把当前面板的可见屏幕矩形交给内置触摸监视器（仅在 hd_touchd 开启时有效），供 GUARD 兜底。
-     * NORMAL / ALL_APPS：读取 ExpandablePanelHost 当前可见卡片 + 底栏的精确边界（上方透明区不拦截空白点击）；SEARCH：底部全宽面板。
-     */
     private fun syncDockGuard() {
         val tm = touchDaemon ?: return
         if (!guardActive() || !windowOnScreen || state != State.SHOWN) {
@@ -627,34 +645,26 @@ class DockOverlayService : Service(),
                 clearGuard()
                 return
             }
-            val h = if (sp.height > 0) sp.height else dp(SEARCH_PANEL_H_DP)
+            val h = if (sp.height > 0) sp.height - sp.sheetTopPx() else dp(SEARCH_PANEL_H_DP)
             val sh = screenHeight()
             val sw = screenWidth()
-            val top = sh - h
+            val top = (sh - h).coerceAtLeast(0)
             tm.sendGuard(true, 0f, top.toFloat(), sw.toFloat(), sh.toFloat())
             Log.i(TAG, "search guard [0,$top]-[$sw,$sh]")
             return
         }
 
-        updateGuardFromHost()
-    }
-
-    /** 用 ExpandablePanelHost.getVisibleScreenRect 实时更新 GUARD 矩形（面板可见区域变化时回调）。 */
-    private fun updateGuardFromHost() {
-        val tm = touchDaemon ?: return
-        // V1.5.3 强制状态守卫：仅 SHOWN 且 NORMAL/ALL_APPS 且面板已挂载时允许下发 GUARD ON；其余情况一律清 GUARD
-        if (state != State.SHOWN || !guardActive() || !windowOnScreen ||
-            (panelMode != Mode.NORMAL && panelMode != Mode.ALL_APPS)
-        ) {
+        val mp = mainPanel
+        if (mp == null || !mp.isAttachedToWindow || mp.width <= 0 || mp.height <= 0) {
             clearGuard()
             return
         }
-        val host = panelHost
-        if (host == null || !host.isAttachedToWindow) {
-            clearGuard()
-            return
-        }
-        if (!host.getVisibleScreenRect(guardRect)) {
+        mp.getLocationOnScreen(tmpLoc)
+        val baseX = tmpLoc[0] - mp.translationX.roundToInt()
+        val baseY = tmpLoc[1] - mp.translationY.roundToInt()
+        val sheetTop = (baseY + mp.sheetTopPx()).coerceAtMost(baseY + mp.height)
+        guardRect.set(baseX, sheetTop, baseX + mp.width, baseY + mp.height)
+        if (guardRect.isEmpty) {
             clearGuard()
             return
         }
@@ -665,20 +675,69 @@ class DockOverlayService : Service(),
             guardRect.right.toFloat(),
             guardRect.bottom.toFloat()
         )
-        Log.i(TAG, "panel guard [${guardRect.left},${guardRect.top}]-[${guardRect.right},${guardRect.bottom}] mode=$panelMode")
+        Log.i(TAG, "main guard [${guardRect.left},${guardRect.top}]-[${guardRect.right},${guardRect.bottom}]")
     }
 
-    /** 本次呼出是否走原生 GUARD（hd_touchd 在跑）：是则不再叠加全屏点击背板 */
     private fun guardActive(): Boolean = showUseGuard
 
-    private fun showDock() = showPanel(Mode.NORMAL)
+    private fun isLockedOrScreenOff(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return km?.isKeyguardLocked == true || pm?.isInteractive == false
+    }
 
-    /**
-     * 显示 / 切换面板：
-     * - hd_touchd 未运行时挂透明点击背板（2032）承接「点空白收起」；
-     * - hd_touchd 运行时由 GUARD 负责空白点击，不挂背板，两种机制严格二选一。
-     */
+    private fun showDock() {
+        if (isLockedOrScreenOff()) {
+            Log.i(TAG, "showDock skipped: locked or screen off")
+            hideDock()
+            return
+        }
+        showPanel(Mode.MAIN)
+    }
+
     private fun showPanel(mode: Mode) {
+        val isAutoMode = DockTheme.getMode(this) == DockTheme.MODE_SYSTEM
+        val freshSummon = state == State.HIDDEN && !windowOnScreen
+
+        if (freshSummon && isAutoMode) {
+            val seq = ++summonSeq
+            LiquidGlassEngine.sampleBottomLuminance(activeWm ?: wm, timeoutMs = 140L) { avgL ->
+                if (seq != summonSeq || isLockedOrScreenOff()) return@sampleBottomLuminance
+                val sysDark = (resources.configuration.uiMode and
+                    android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                    android.content.res.Configuration.UI_MODE_NIGHT_YES
+                val resolvedDark = when {
+                    avgL == null -> lastAutoIsDark ?: sysDark
+                    avgL > 0.56f -> false
+                    avgL < 0.44f -> true
+                    else -> lastAutoIsDark ?: sysDark
+                }
+                lastAutoIsDark = resolvedDark
+                val lumStr = if (avgL != null) String.format(java.util.Locale.US, "%.2f", avgL) else "n/a"
+                Log.d(TAG, "backdropLum avg=$lumStr -> theme=${if (resolvedDark) "dark" else "light"}")
+                presentPanel(mode, DockTheme.resolve(this, overrideIsDark = resolvedDark))
+            }
+            return
+        }
+
+        val nextPalette = DockTheme.resolve(this, overrideIsDark = if (isAutoMode) lastAutoIsDark else null)
+        val needCaptureBeforeMount = freshSummon && nextPalette.needsLiquidGlassBackdrop
+
+        if (needCaptureBeforeMount) {
+            val seq = ++summonSeq
+            LiquidGlassEngine.captureBackdropBeforeSummon(activeWm ?: wm) { glassOk ->
+                if (seq != summonSeq || isLockedOrScreenOff()) return@captureBackdropBeforeSummon
+                Log.i(TAG, "liquidGlass pre-summon capture ok=$glassOk")
+                presentPanel(mode, DockTheme.resolve(this, overrideIsDark = if (isAutoMode) lastAutoIsDark else null))
+            }
+            return
+        }
+
+        summonSeq++
+        presentPanel(mode, nextPalette)
+    }
+
+    private fun presentPanel(mode: Mode, palette: DockTheme.Palette) {
         showUseGuard = touchDaemon?.isRunning() == true
         if (showUseGuard) {
             removeBackdrop()
@@ -696,13 +755,14 @@ class DockOverlayService : Service(),
                 WindowManager.LayoutParams.MATCH_PARENT,
                 overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
                 windowAnimations = 0
+                GlassBlurHelper.clearWindowBlur(this)
             }
             backdrop = v
             addWindow("backdrop", v, blp)
@@ -711,171 +771,151 @@ class DockOverlayService : Service(),
         animator?.cancel()
         animator = null
         panelMode = mode
+        currentPalette = palette
         when (mode) {
-            Mode.NORMAL -> enterNormal()
-            Mode.ALL_APPS -> enterAllApps()
+            Mode.MAIN -> enterMain()
             Mode.SEARCH -> enterSearch()
         }
 
         windowOnScreen = true
         state = State.SHOWN
-        Log.i(TAG, "state -> SHOWN mode=$mode (backdrop=${backdrop != null}, guard=${guardActive()})")
+        Log.i(
+            TAG,
+            "state -> SHOWN mode=$mode panel=${currentPalette.panelStyle} btn=${currentPalette.buttonStyle} " +
+                "cols=${currentPalette.gridColumns} glassBackdrop=${LiquidGlassEngine.hasValidBackdrop()} " +
+                "(backdrop=${backdrop != null}, guard=${guardActive()})"
+        )
 
         syncDockGuard()
         ui.postDelayed({ syncDockGuard() }, 210L)
 
-        scheduleAutoHide(AUTO_HIDE_MS)
+        resetAutoHide()
         ensureFreshData()
     }
 
-    /**
-     * 懒创建 NORMAL / ALL_APPS 共用的可扩展面板宿主 ExpandablePanelHost(this, dockBar, allAppsView, actionBar)：
-     * 底部三钮锁死在容器最底端，上方卡片区域通过 Canvas 裁剪 + 高度插值平滑扩展/收缩，全程 0 requestLayout。
-     */
-    private fun ensurePanelHost(p: DockTheme.Palette): ExpandablePanelHost {
-        val bar = dockBar ?: DockBarView(this).also {
-            it.listener = this
-            dockBar = it
-        }
-        val av = allAppsView ?: AllAppsView(this).also {
+    private fun ensureMainPanel(p: DockTheme.Palette): MainDockPanelView {
+        val mp = mainPanel ?: MainDockPanelView(this).also {
             it.listener = this
             it.iconLoader = { pkg -> RootController.iconOf(this, pkg) }
-            allAppsView = it
-        }
-        val ab = actionBar ?: BottomActionBarView(this).also {
-            it.listener = this
-            actionBar = it
-        }
-
-        val host = panelHost ?: ExpandablePanelHost(this, bar, av, ab).also {
-            it.onBlankTap = { hideDock() }
-            it.onVisibleBoundsChanged = { updateGuardFromHost() }
-            it.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                if (panelHostAttached && state == State.SHOWN && panelMode != Mode.SEARCH) updateGuardFromHost()
+            it.onUserInteraction = { resetAutoHide() }
+            it.onBackGesture = {
+                Log.d(TAG, "gesture -> edge back MAIN -> hideDock")
+                hideDock()
             }
-            panelHost = it
-        }
-
-        host.palette = p
-        bar.palette = p
-        av.palette = p
-        ab.palette = p
-        av.maxHeightPx = (screenHeight() * 0.75f - dp(DOCK_SHOWN_Y_DP)).toInt()
-        return host
-    }
-
-    /** 挂载 panelHost 窗口（已挂则复用，不重建）；显式关闭窗口动画，避免 WindowManager 自带动画干扰扩展过渡 */
-    private fun attachPanelHost(host: ExpandablePanelHost) {
-        if (panelHostAttached) return
-        val lp = panelHostLp ?: newPanelHostLp().also { panelHostLp = it }
-        lp.y = dp(PANEL_HOST_Y_DP)
-        lp.windowAnimations = 0
-        addWindow("panel-host", host, lp)
-        panelHostAttached = true
-    }
-
-    private fun enterNormal() {
-        val p = DockTheme.resolve(this)
-        val host = ensurePanelHost(p)
-        val bar = dockBar!!
-        val ab = actionBar!!
-
-        bar.apps = RootController.cached()
-        bar.resetScroll()
-        ab.allAppsActive = false
-
-        val fresh = !panelHostAttached
-        if (fresh) {
-            // 初次呼出 / 从 SEARCH 返回：先锁定常态高度再挂载
-            host.resetToNormalImmediate()
-            host.alpha = 1f
-            host.translationY = 0f
-            attachPanelHost(host)
-            // 先挂 panelHost 再移除 searchPanel，减少窗口切换空窗帧
-            removeSearchPanel()
-            host.playInitialSummonAnim()
-        } else {
-            // 已在屏内：直接锁定常态高度，绝不重建窗口
-            host.resetToNormalImmediate()
-            host.alpha = 1f
-            host.translationY = 0f
-            removeSearchPanel()
-        }
-        host.post { if (panelHostAttached && panelMode == Mode.NORMAL) updateGuardFromHost() }
-    }
-
-    private fun enterAllApps() {
-        val p = DockTheme.resolve(this)
-        val host = ensurePanelHost(p)
-        val av = allAppsView!!
-
-        // 先同步赋值：AppCatalog 已加载时直接满图无等待（图标命中 IconBitmapCache，未命中的异步补齐）
-        av.apps = AppCatalog.orderedApps(RootController.cached())
-        av.resetScroll()
-
-        val fresh = !panelHostAttached
-        if (fresh) {
-            host.resetToNormalImmediate()
-            host.alpha = 1f
-            host.translationY = 0f
-            attachPanelHost(host)
-            removeSearchPanel()
-            host.post {
-                if (panelHostAttached && panelMode == Mode.ALL_APPS) {
-                    host.setExpanded(true, animate = false)
-                    updateGuardFromHost()
+            it.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
+                    Log.d(TAG, "gesture -> KEYCODE_BACK MAIN -> hideDock")
+                    hideDock()
+                    true
+                } else false
+            }
+            it.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (mainPanelAttached && state == State.SHOWN && panelMode == Mode.MAIN) {
+                    syncDockGuard()
                 }
             }
+            mainPanel = it
+        }
+        mp.palette = p
+        mp.maxHeightPx = (screenHeight() * 0.62f).toInt()
+        return mp
+    }
+
+    private fun enterMain() {
+        val p = currentPalette
+        val mp = ensureMainPanel(p)
+        mp.windowStopsAboveNavBar = false
+        mp.setBlurSuppressed(false)
+        mp.apps = AppSorter.sort(this, AppCatalog.orderedApps(RootController.cached()))
+        mp.resetScroll()
+
+        val fresh = !mainPanelAttached
+        if (fresh) {
+            val lp = mainPanelLp ?: newMainPanelLp().also { mainPanelLp = it }
+            lp.type = overlayType()
+            applyPanelBottomAnchor(lp)
+            lp.windowAnimations = 0
+            GlassBlurHelper.clearWindowBlur(lp)
+            mp.alpha = 0f
+            mp.translationY = dp(16).toFloat()
+            addWindow("main-panel", mp, lp)
+            mainPanelAttached = true
+            removeSearchPanel()
+            mp.animate().cancel()
+            mp.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(150L)
+                .setInterpolator(enterInterpolator)
+                .withEndAction {
+                    if (mainPanelAttached && state == State.SHOWN && panelMode == Mode.MAIN) {
+                        syncDockGuard()
+                    }
+                }
+                .start()
         } else {
-            host.setExpanded(true, animate = true)
+            mp.alpha = 1f
+            mp.translationY = 0f
+            removeSearchPanel()
         }
 
-        // 仅当目录过期时才在后台线程异步刷新并 diff 更新
         if (AppCatalog.isStale()) loadCatalogAsync()
+        mp.post { if (mainPanelAttached && panelMode == Mode.MAIN) syncDockGuard() }
     }
 
     private fun enterSearch() {
-        val p = DockTheme.resolve(this)
-        panelHost?.cancelAnimator()
+        val p = currentPalette
         removeSearchPanel()
 
         val sp = SearchPanelView(this)
         sp.listener = this
         sp.iconLoader = { pkg -> RootController.iconOf(this, pkg) }
         sp.palette = p
+        sp.windowStopsAboveNavBar = false
         sp.t9Mode = DockTheme.isKeyboardT9(this)
         sp.clearQuery(false)
         sp.candidates = AppCatalog.search("", sp.t9Mode, RootController.cached())
+        sp.onUserInteraction = { resetAutoHide() }
+        sp.onBackGesture = {
+            Log.d(TAG, "gesture -> edge back SEARCH -> MAIN")
+            showPanel(Mode.MAIN)
+        }
+        sp.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
+                Log.d(TAG, "gesture -> KEYCODE_BACK SEARCH -> MAIN")
+                showPanel(Mode.MAIN)
+                true
+            } else false
+        }
+
         val lp = newSearchLp().also { searchLp = it }
-        lp.y = 0
+        lp.type = overlayType()
+        applyPanelBottomAnchor(lp)
+        GlassBlurHelper.clearWindowBlur(lp)
         sp.alpha = 0f
         sp.translationY = dp(18).toFloat()
-        // 先挂载 searchPanel 再移除 panelHost，减少窗口切换空窗帧
+
         addWindow("search-panel", sp, lp)
         searchPanel = sp
         searchAttached = true
 
-        removePanelHost()
+        removeMainPanel()
         animateIn(listOf(sp))
         loadCatalogAsync()
     }
 
-    /** 后台刷新全机应用目录；扫描完毕若仍在对应面板再回填，避免主线程卡顿 */
     private fun loadCatalogAsync() {
         val exec = io ?: return
         exec.execute {
             try {
                 AppCatalog.refreshIfNeeded(this)
-                val ordered = AppCatalog.orderedApps(RootController.cached())
+                val ordered = AppSorter.sort(this, AppCatalog.orderedApps(RootController.cached()))
                 IconBitmapCache.clearMissing()
                 IconBitmapCache.prewarm(this, ordered.map { it.pkg }, ICON_PREWARM_COUNT)
                 ui.post {
                     if (state == State.DRAGGING) return@post
-                    when (panelMode) {
-                        Mode.ALL_APPS -> allAppsView?.apps = ordered
-                        Mode.SEARCH -> refreshSearchCandidates()
-                        Mode.NORMAL -> Unit
-                    }
+                    mainPanel?.apps = ordered
+                    if (panelMode == Mode.SEARCH) refreshSearchCandidates()
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "catalog refresh failed", t)
@@ -883,7 +923,6 @@ class DockOverlayService : Service(),
         }
     }
 
-    /** 屏蔽名单 / 系统隐藏过滤变更后：后台重拉最近任务，并同步刷新三个面板的数据源。 */
     private fun handleFilterChanged() {
         if (state == State.DRAGGING) return
         AppCatalog.invalidateCache()
@@ -892,15 +931,14 @@ class DockOverlayService : Service(),
             try {
                 AppCatalog.refreshIfNeeded(this, true)
                 val list = RootController.refresh(this, 60)
-                val ordered = AppCatalog.orderedApps(list)
+                val ordered = AppSorter.sort(this, AppCatalog.orderedApps(list))
                 IconBitmapCache.clearMissing()
                 IconBitmapCache.prewarm(this, ordered.map { it.pkg }, ICON_PREWARM_COUNT)
                 ui.post {
                     if (state == State.DRAGGING) return@post
-                    dockBar?.apps = list
-                    allAppsView?.apps = ordered
+                    mainPanel?.apps = ordered
                     if (panelMode == Mode.SEARCH) refreshSearchCandidates()
-                    if (panelHostAttached && state == State.SHOWN && panelMode != Mode.SEARCH) updateGuardFromHost()
+                    if (mainPanelAttached && state == State.SHOWN && panelMode == Mode.MAIN) syncDockGuard()
                     Log.i(TAG, "filter changed: recents=${list.size} ordered=${ordered.size}")
                 }
             } catch (t: Throwable) {
@@ -950,47 +988,55 @@ class DockOverlayService : Service(),
         }
     }
 
-    /** 完整收起：先立即卸背板，淡出结束后卸载所有悬浮窗（空闲窗口数保持 0）。 */
     private fun hideDock() {
-        // V1.5.3：GUARD OFF 不受「已在 HIDDEN」提前 return 阻断，入口先无条件清一次
+        summonSeq++
         clearGuard()
         removeBackdrop()
         scheduleAutoHide(0L)
         animator?.cancel()
         animator = null
-        panelHost?.cancelAnimator()
-        // 先卸载所有悬浮窗（removeViewImmediate），再落 HIDDEN，最后显式补发 GUARD OFF
         if (windowOnScreen || state != State.HIDDEN || attachedViews().isNotEmpty()) {
             detachAllPanels()
             windowOnScreen = false
             Log.i(TAG, "state -> HIDDEN (unloaded)")
         }
+        LiquidGlassEngine.releaseBackdrop()
         state = State.HIDDEN
         clearGuard()
     }
 
-    /**
-     * 只把内容抹掉、窗口留在原位 —— 拖拽期间必须用这个。
-     * NORMAL / ALL_APPS 直接置 panelHost.alpha=0（卡片与底栏一起隐藏，触摸流不断开）。
-     */
+    /** 拖拽期间隐去卡片与局部模糊但保留窗口挂载，确保触摸流不断开 */
     private fun concealInstant() {
         animator?.cancel()
         animator = null
-        panelHost?.cancelAnimator()
+        mainPanel?.animate()?.cancel()
+        mainPanel?.setBlurSuppressed(true)
+        searchPanel?.animate()?.cancel()
+        searchPanel?.setBlurSuppressed(true)
         for (v in attachedViews()) {
             v.alpha = 0f
             v.translationY = 0f
         }
+        Log.i(TAG, "concealInstant: panel alpha=0, local blur suppressed")
     }
 
     private fun scheduleAutoHide(delayMs: Long) {
         ui.removeCallbacks(autoHideRunnable)
-        if (delayMs > 0) ui.postDelayed(autoHideRunnable, delayMs)
+        if (delayMs > 0 && state == State.SHOWN) ui.postDelayed(autoHideRunnable, delayMs)
+    }
+
+    private fun resetAutoHide() {
+        if (state == State.DRAGGING) {
+            scheduleAutoHide(0L)
+            return
+        }
+        if (state != State.SHOWN) return
+        scheduleAutoHide(AUTO_HIDE_MS)
     }
 
     private val autoHideRunnable = Runnable {
         if (state == State.SHOWN) {
-            Log.i(TAG, "auto hide (idle ${AUTO_HIDE_MS}ms)")
+            Log.i(TAG, "auto hide (idle ${AUTO_HIDE_MS}ms mode=$panelMode)")
             hideDock()
         }
     }
@@ -1000,10 +1046,8 @@ class DockOverlayService : Service(),
         barRefreshIfStale(age > if (DockAccessibilityService.isConnected()) 15_000L else STALE_MS)
     }
 
-    /** 后台切应用时静默预刷新缓存，保证下次呼出 Dock 0 延迟且不二次闪烁 */
-    private fun schedulePreRefresh(pkg: String) {
+    private fun schedulePreRefresh(@Suppress("UNUSED_PARAMETER") pkg: String) {
         if (state != State.HIDDEN) return
-        // 刚刷新过（如通过 Dock 切应用后的 500ms 刷新）则跳过，避免重复执行 su
         if (RootController.cacheAgeMs() < 600L) return
         refreshAsync()
     }
@@ -1011,8 +1055,7 @@ class DockOverlayService : Service(),
     private fun barRefreshIfStale(force: Boolean) {
         if (!force) {
             val cached = RootController.cached()
-            dockBar?.apps = cached
-            allAppsView?.apps = AppCatalog.orderedApps(cached)
+            mainPanel?.apps = AppSorter.sort(this, AppCatalog.orderedApps(cached))
             if (panelMode == Mode.SEARCH) refreshSearchCandidates()
             return
         }
@@ -1026,17 +1069,10 @@ class DockOverlayService : Service(),
         exec.execute {
             try {
                 val list = RootController.refresh(this, 60)
+                val ordered = AppSorter.sort(this, AppCatalog.orderedApps(list))
                 ui.post {
                     refreshing.set(false)
-                    val bar = dockBar
-                    // 列表内容（包名 + taskId）完全一致时跳过赋值，避免无谓重绘闪烁
-                    if (bar != null && !(bar.apps.size == list.size &&
-                                bar.apps.indices.all { bar.apps[it].pkg == list[it].pkg && bar.apps[it].taskId == list[it].taskId })
-                    ) {
-                        bar.apps = list
-                        Log.i(TAG, "dock data updated: ${bar.apps.size}")
-                    }
-                    allAppsView?.apps = AppCatalog.orderedApps(list)
+                    mainPanel?.apps = ordered
                     if (panelMode == Mode.SEARCH) refreshSearchCandidates()
                 }
             } catch (t: Throwable) {
@@ -1059,8 +1095,34 @@ class DockOverlayService : Service(),
                 Log.e(TAG, "switchTo failed", t)
                 false
             }
-            Log.i(TAG, "switch ${app.pkg} -> $ok")
-            if (!ok) ui.post { toast("切换失败：${app.label}") }
+            var verified = ok
+            if (!verified) {
+                // HyperOS 上 am start 可能在任务前置或动画未完成时返回 false，先复检前台避免误报
+                verified = RootController.waitForeground(app.pkg, 450) ||
+                    RootController.foregroundPackage() == app.pkg
+                if (!verified) {
+                    verified = try {
+                        val launchIntent = packageManager.getLaunchIntentForPackage(app.pkg)
+                        if (launchIntent != null) {
+                            launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(launchIntent)
+                            RootController.waitForeground(app.pkg, 400) ||
+                                RootController.foregroundPackage() == app.pkg || true
+                        } else {
+                            false
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "onTap fallback startActivity failed: ${app.pkg}", t)
+                        false
+                    }
+                }
+            }
+            Log.i(TAG, "switch ${app.pkg} -> raw=$ok verified=$verified")
+            if (verified) {
+                AppSorter.recordLaunch(this, app.pkg)
+            } else {
+                ui.post { toast("切换失败：${app.label}") }
+            }
             ui.postDelayed({ refreshAsync() }, 500)
         }
     }
@@ -1069,23 +1131,12 @@ class DockOverlayService : Service(),
         onTap(app)
     }
 
-    override fun onDismiss() {
-        if (state == State.SHOWN) {
-            Log.i(TAG, "dismiss by outside/blank tap")
-            hideDock()
-        }
-    }
-
     override fun onOpenSettings() {
         openSettings()
     }
 
-    /**
-     * V1.5.4：Root `am start` 主路径 + startActivity 兜底。
-     * HyperOS 会拦截后台服务在 hideDock() 之后直接 startActivity，改由 uid=0 拉起设置页。
-     */
     private fun openSettings() {
-        Log.i("HyperDock", "openSettings triggered")
+        Log.i(TAG, "openSettings triggered")
         hideDock()
         val exec = io
         if (exec == null) {
@@ -1098,7 +1149,7 @@ class DockOverlayService : Service(),
             } catch (_: Throwable) {
                 false
             }
-            Log.i("HyperDock", "openSettings root am start -> $ok")
+            Log.i(TAG, "openSettings root am start -> $ok")
             if (!ok) ui.post { startSettingsFallback() }
         }
     }
@@ -1110,34 +1161,8 @@ class DockOverlayService : Service(),
             }
             startActivity(intent)
         } catch (t: Throwable) {
-            Log.e("HyperDock", "openSettings fallback failed", t)
+            Log.e(TAG, "openSettings fallback failed", t)
         }
-    }
-
-    /**
-     * 左圆钮：在 NORMAL ↔ ALL_APPS 之间切换。
-     * 不重建窗口、不重挂窗口、不播初次呼出动画；只同步填充数据后驱动 ExpandablePanelHost 平滑扩展/收缩。
-     */
-    override fun onToggleAllApps() {
-        if (state != State.SHOWN) return
-        if (panelMode == Mode.SEARCH) return
-        val host = panelHost ?: return
-        if (panelMode == Mode.NORMAL) {
-            val av = allAppsView ?: return
-            // 先同步赋值：已加载时满图无等待
-            av.apps = AppCatalog.orderedApps(RootController.cached())
-            av.resetScroll()
-            panelMode = Mode.ALL_APPS
-            host.setExpanded(true, animate = true)
-            // 仅当目录过期时才后台异步刷新并 diff 更新
-            if (AppCatalog.isStale()) loadCatalogAsync()
-            Log.i(TAG, "toggle all apps -> ALL_APPS (expand)")
-        } else {
-            panelMode = Mode.NORMAL
-            host.setExpanded(false, animate = true)
-            Log.i(TAG, "toggle all apps -> NORMAL (collapse)")
-        }
-        scheduleAutoHide(AUTO_HIDE_MS)
     }
 
     override fun onOpenSearch() {
@@ -1148,13 +1173,14 @@ class DockOverlayService : Service(),
 
     override fun onCollapseToDock() {
         if (state != State.SHOWN) return
-        Log.i(TAG, "search collapse -> normal dock")
-        showPanel(Mode.NORMAL)
+        Log.i(TAG, "search collapse -> main panel")
+        showPanel(Mode.MAIN)
     }
 
     override fun onQueryChanged(query: String, t9Mode: Boolean) {
         val sp = searchPanel ?: return
         sp.candidates = AppCatalog.search(query, t9Mode, RootController.cached())
+        resetAutoHide()
     }
 
     override fun onKeyboardModeChanged(t9Mode: Boolean) {
@@ -1164,17 +1190,14 @@ class DockOverlayService : Service(),
 
     override fun onDragStart(app: RootController.RecentApp, rawX: Float, rawY: Float) {
         state = State.DRAGGING
+        scheduleAutoHide(0L)
         draggedApp = app
-        // 拖拽期间立刻卸掉透明背板，避免占用显存或干扰触摸流
         removeBackdrop()
 
         val active: View? = when (panelMode) {
-            Mode.NORMAL -> dockBar
-            Mode.ALL_APPS -> allAppsView
+            Mode.MAIN -> mainPanel
             Mode.SEARCH -> searchPanel
         }
-
-        // 记录活动面板当前真实屏幕矩形，交给预览层做 NORMAL 态"拖回原卡片取消"判定
         val bounds = RectF()
         if (active != null) {
             val loc = IntArray(2)
@@ -1184,14 +1207,12 @@ class DockOverlayService : Service(),
                 (loc[0] + active.width).toFloat(), (loc[1] + active.height).toFloat()
             )
         }
-        // NORMAL / ALL_APPS：直接置 panelHost.alpha=0f，卡片与底栏一起隐藏且触摸流不断开
         concealInstant()
         touchDaemon?.sendGuard(false, 0f, 0f, 0f, 0f)
         attachPreview()
         val pv = preview
         if (pv != null) {
-            // ALL_APPS / SEARCH 大面板态改用屏幕最底部 90~100% 横条取消
-            pv.cancelStrip = panelMode != Mode.NORMAL
+            pv.cancelStrip = true
             pv.dockBounds = bounds
             pv.dragIcon = app.icon ?: RootController.iconOf(this, app.pkg)
             pv.dragLabel = app.label
@@ -1202,8 +1223,7 @@ class DockOverlayService : Service(),
         }
         Log.i(
             TAG,
-            "state -> DRAGGING mode=$panelMode app=${app.pkg} taskId=${app.taskId} rawY=$rawY " +
-                    "bounds=[${bounds.left.toInt()},${bounds.top.toInt()}]-[${bounds.right.toInt()},${bounds.bottom.toInt()}] zone=${pv?.zone}"
+            "state -> DRAGGING mode=$panelMode app=${app.pkg} taskId=${app.taskId} rawY=$rawY zone=${pv?.zone}"
         )
     }
 
@@ -1240,8 +1260,6 @@ class DockOverlayService : Service(),
         }
         detachPreview()
         Log.i(TAG, "drag end zone=$z app=${app?.pkg} taskId=${app?.taskId}")
-
-        // 释放瞬间立刻让所有面板窗口离屏（alpha 已是 0，走 instant 分支无闪烁）
         hideDock()
 
         val exec = io
@@ -1258,6 +1276,7 @@ class DockOverlayService : Service(),
     // ---------------------------------------------------------------- 中区：原生小窗
 
     private fun doMiniWindow(app: RootController.RecentApp) {
+        val beforeIds = try { MiniWindow.freeformTaskIds().toSet() } catch (_: Throwable) { emptySet() }
         val ok = try {
             MiniWindow.openWithRetry(app, this) { newTaskId ->
                 Log.i(TAG, "taskId rebound ${app.taskId} -> $newTaskId")
@@ -1266,14 +1285,19 @@ class DockOverlayService : Service(),
             Log.e(TAG, "MiniWindow threw", t)
             false
         }
-        Log.i(TAG, "MiniWindow result for ${app.pkg}: $ok freeform=${MiniWindow.freeformTaskIds()}")
+        var verified = ok
+        if (!verified) {
+            try { Thread.sleep(350) } catch (_: InterruptedException) {}
+            val afterIds = try { MiniWindow.freeformTaskIds().toSet() } catch (_: Throwable) { emptySet() }
+            verified = (app.taskId > 0 && app.taskId in afterIds) || (afterIds - beforeIds).isNotEmpty()
+        }
+        Log.i(TAG, "MiniWindow result for ${app.pkg}: raw=$ok verified=$verified freeform=${MiniWindow.freeformTaskIds()}")
 
-        ui.post {
-            if (ok) {
-                toast("${app.label} → 原生小窗")
-            } else {
-                toast("${app.label} 小窗失败：任务可能已被系统回收")
-            }
+        if (verified) {
+            AppSorter.recordLaunch(this, app.pkg)
+            Log.d(TAG, "miniWindow opened silently: ${app.label}")
+        } else {
+            ui.post { toast("${app.label} 小窗失败：任务可能已被系统回收") }
         }
         ui.postDelayed({ refreshAsync() }, 700)
     }
@@ -1283,7 +1307,6 @@ class DockOverlayService : Service(),
     private fun doSplitUpper(app: RootController.RecentApp) {
         val fg = RootController.foregroundPackage()
         if (isHome(fg) || fg == null) {
-            Log.w(TAG, "split(upper) aborted: foreground=$fg 不支持分屏")
             ui.post { toast("桌面不支持分屏：请先打开一个应用，再从它上面呼出 Dock") }
             return
         }
@@ -1296,27 +1319,26 @@ class DockOverlayService : Service(),
         }
         Log.i(TAG, "SplitWindow(upper target=${app.pkg} orig=$fg) -> $ok\n${SplitWindow.splitSnapshot()}")
 
-        ui.post {
-            if (ok) toast("已分屏：${app.label} 放入上半屏")
-            else toast("分屏未生效：${app.label}")
+        var verified = ok
+        if (!verified) {
+            try { Thread.sleep(350) } catch (_: InterruptedException) {}
+            val snap = try { SplitWindow.splitSnapshot() } catch (_: Throwable) { "" }
+            verified = snap.contains(app.pkg)
+        }
+        if (verified) {
+            AppSorter.recordLaunch(this, app.pkg)
+            Log.d(TAG, "split(upper) ok silently: ${app.label}")
+        } else {
+            ui.post { toast("分屏未生效：${app.label}") }
         }
         ui.postDelayed({ refreshAsync() }, 900)
     }
 
     // ---------------------------------------------------------------- 下区：原应用在上、目标在下
 
-    /**
-     * 下区精准分屏的"换序组合拳"：
-     * 1) 记录当前前台应用 origPkg（桌面直接拦截）；
-     * 2) 先把目标应用切到前台（switchTo + waitForeground）；
-     * 3) 立即调用 SplitWindow.start(origPkg)：系统把 PendingIntent 新起的 origPkg 放上半屏，
-     *    当前前台的目标应用留在下半屏；
-     * 4) isInSplit 后验并反馈。
-     */
     private fun doSplitLower(app: RootController.RecentApp) {
         val origPkg = RootController.foregroundPackage()
         if (origPkg == null || isHome(origPkg)) {
-            Log.w(TAG, "split(lower) aborted: foreground=$origPkg 不支持分屏")
             ui.post { toast("桌面不支持分屏：请先打开一个应用，再从它上面呼出 Dock") }
             return
         }
@@ -1330,7 +1352,6 @@ class DockOverlayService : Service(),
         }
         val fgOk = switched || RootController.waitForeground(app.pkg, 900)
         if (!fgOk) {
-            Log.w(TAG, "split(lower) aborted: ${app.pkg} 未到达前台")
             ui.post { toast("分屏失败：${app.label} 未能切到前台") }
             return
         }
@@ -1338,7 +1359,7 @@ class DockOverlayService : Service(),
         val ok = try {
             SplitWindow.start(this, origPkg)
         } catch (t: Throwable) {
-            Log.e(TAG, "split(lower) SplitWindow threw", t)
+            Log.e(TAG, "SplitWindow threw", t)
             false
         }
         Log.i(
@@ -1346,9 +1367,17 @@ class DockOverlayService : Service(),
             "SplitWindow(lower orig=$origPkg target=${app.pkg}) -> $ok\n${SplitWindow.splitSnapshot()}"
         )
 
-        ui.post {
-            if (ok) toast("已分屏：${app.label} 在下半屏，原应用在上方")
-            else toast("分屏未生效：${app.label}")
+        var verified = ok
+        if (!verified) {
+            try { Thread.sleep(350) } catch (_: InterruptedException) {}
+            val snap = try { SplitWindow.splitSnapshot() } catch (_: Throwable) { "" }
+            verified = snap.contains(origPkg) && snap.contains(app.pkg)
+        }
+        if (verified) {
+            AppSorter.recordLaunch(this, app.pkg)
+            Log.d(TAG, "split(lower) ok silently: ${app.label}")
+        } else {
+            ui.post { toast("分屏未生效：${app.label}") }
         }
         ui.postDelayed({ refreshAsync() }, 900)
     }

@@ -48,6 +48,9 @@ class DockAccessibilityService : AccessibilityService() {
         @JvmStatic
         fun isConnected(): Boolean = instance != null
 
+        @JvmStatic
+        fun current(): DockAccessibilityService? = instance
+
         /**
          * 是否已在系统设置里勾选（不一定已连接，冷启动有几秒延迟）。
          * 用于主界面提示，不能用来判断能否挂窗口。

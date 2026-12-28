@@ -108,6 +108,7 @@ static long long g_down_ms = 0;
 static int g_in_corner = 0;      /* 起手是否在角区 */
 static int g_left_side = 0;
 static int g_guard_on = 0;
+static int g_paused = 0;         /* 息屏/锁屏暂停：不判底角、不判 GUARD，纯直通 */
 static float g_gL = 0, g_gT = 0, g_gR = 0, g_gB = 0;
 
 /* 内核事件队列溢出（SYN_DROPPED）后的丢弃态：丢弃到下一个 SYN_REPORT 为止 */
@@ -429,8 +430,8 @@ static int judge_frame(void) {
         g_down_py = py;
         g_down_ms = now_ms();
         g_left_side = px < g_screen_w * 0.5f;
-        /* 面板已弹出（g_guard_on）时暂停底角暂存，消除左下/右下圆钮与键盘边角键的 120ms 延迟或误吞 */
-        g_in_corner = g_guard_on ? 0 : in_corner(px, py);
+        /* 面板已弹出（g_guard_on）或息屏/锁屏暂停（g_paused）时暂停底角暂存，消除圆钮/键盘边角键的 120ms 延迟或误吞，锁屏下也不误触发 */
+        g_in_corner = (g_guard_on || g_paused) ? 0 : in_corner(px, py);
 
         if (!g_in_corner) {
             /* 非角区：先看 guard 点空白收起 */
@@ -551,6 +552,25 @@ static void parse_cmd(char *line) {
     if (nl) *nl = 0;
     if (!strncmp(line, "EXIT", 4)) {
         g_stop = 1;
+        return;
+    }
+    if (!strncmp(line, "PAUSE", 5)) {
+        int v = 0;
+        if (sscanf(line, "PAUSE %d", &v) == 1) {
+            if (v != 0) {
+                g_paused = 1;
+                g_guard_on = 0;
+                /* 底角暂存尚未吐出：清空缓存并吞掉本次手势剩余帧，
+                 * 既不向系统遗留半截按下态（防假按住），也不在息屏/锁屏瞬间误触发呼出 */
+                if (g_in_corner && !g_swallow) {
+                    g_in_corner = 0;
+                    g_swallow = 1;
+                }
+                g_stash_n = 0;
+            } else {
+                g_paused = 0;
+            }
+        }
         return;
     }
     if (!strncmp(line, "GUARD", 5)) {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.hyperdock.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 42
-        versionName = "1.5.6"
+        versionCode = 60
+        versionName = "2.5.3"
     }
 
     buildTypes {

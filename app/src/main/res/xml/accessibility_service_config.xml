@@ -5,4 +5,5 @@
     android:accessibilityFlags="flagDefault"
     android:description="@string/a11y_desc"
     android:notificationTimeout="300"
+    android:canTakeScreenshot="true"
     android:settingsActivity="com.hyperdock.app.SettingsActivity" />
