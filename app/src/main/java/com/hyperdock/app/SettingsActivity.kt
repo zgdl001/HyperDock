@@ -110,6 +110,7 @@ class SettingsActivity : Activity() {
     private lateinit var tvBlockedDesc: TextView
     private lateinit var tvBlockedArrow: TextView
     private lateinit var tvHint: TextView
+    private lateinit var tvUpdateStatus: TextView
 
     private var okColor = 0xFF34C759.toInt()
     private var warnColor = 0xFFFF9F0A.toInt()
@@ -138,6 +139,7 @@ class SettingsActivity : Activity() {
             palette = resolved
             applyThemeColors()
         }
+        UpdateChecker.maybeCheck(this)
         updateBlockedSummary()
         updateSegmentStyles()
         refresh()
@@ -285,6 +287,8 @@ class SettingsActivity : Activity() {
             }
         }
         headerRow.addView(tvAppName)
+        tvVersionBadge.setOnClickListener { checkForUpdate() }
+        tvVersionBadge.contentDescription = "当前版本，点击检查更新"
         headerRow.addView(tvVersionBadge)
         content.addView(headerRow)
 
@@ -532,6 +536,54 @@ class SettingsActivity : Activity() {
         addDivider(permCard)
         rowBattery = addPermRow(permCard, "后台保活（忽略电池优化）", "检测中…", "去设置") { requestIgnoreBattery() }
 
+        // ===== 版本更新：默认关闭自动联网，手动检查始终可用 =====
+        addSectionTitle(content, "版本更新")
+        val updateCard = addCard(content, 6)
+        val autoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val autoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        autoCol.addView(makeRowTitle("自动检查更新"))
+        autoCol.addView(makeSubHint().apply {
+            text = "开启后使用 Dock 时通常每天检查一次 GitHub；不自动下载或安装"
+        })
+        autoRow.addView(autoCol)
+        autoRow.addView(Switch(this).apply {
+            isChecked = UpdateChecker.enabled(this@SettingsActivity)
+            contentDescription = "自动检查更新"
+            setOnCheckedChangeListener { _, checked ->
+                UpdateChecker.setEnabled(this@SettingsActivity, checked)
+                if (checked) toast("已开启自动检查更新")
+            }
+        })
+        updateCard.addView(autoRow)
+        addDivider(updateCard)
+        val checkRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+            setOnClickListener { checkForUpdate() }
+        }
+        val checkCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        checkCol.addView(makeRowTitle("检查更新"))
+        tvUpdateStatus = makeSubHint().apply { text = "查看 GitHub 正式发行版" }
+        checkCol.addView(tvUpdateStatus)
+        checkRow.addView(checkCol)
+        checkRow.addView(TextView(this).apply {
+            text = "›"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setPadding(dp(8), 0, dp(2), 0)
+            secondaryTexts.add(this)
+        })
+        updateCard.addView(checkRow)
+
         // ===== 底部简明用法 =====
         addSectionTitle(content, "快捷手势说明")
         val hintCard = addCard(content, 6)
@@ -545,6 +597,42 @@ class SettingsActivity : Activity() {
 
         scrollView.addView(content)
         setContentView(scrollView)
+    }
+
+    private fun checkForUpdate() {
+        if (isFinishing || isDestroyed) return
+        val owner = WeakReference(this)
+        if (UpdateChecker.checkNow(applicationContext) { result ->
+                owner.get()?.showUpdateResult(result)
+            }) {
+            tvUpdateStatus.text = "正在检查更新…"
+            toast("正在检查更新")
+        } else {
+            toast("正在检查，请稍后再试")
+        }
+    }
+
+    private fun showUpdateResult(result: UpdateChecker.Result) {
+        if (isFinishing || isDestroyed) return
+        val message = when {
+            result.error != null -> result.error
+            result.newer -> "当前 v" + result.current + "，最新 v" + result.latest + "。"
+            result.latest == result.current -> "当前已是最新版本（v" + result.current + "）"
+            else -> "本机 v" + result.current + "，最新正式版 v" + result.latest + "。无需更新。"
+        }
+        tvUpdateStatus.text = message
+        val builder = AlertDialog.Builder(this)
+            .setTitle(if (result.newer) "发现新版本" else "检查更新")
+            .setMessage(message)
+            .setNegativeButton("关闭", null)
+        if (result.newer || result.error != null) {
+            builder.setPositiveButton("打开 GitHub 发布页") { _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.RELEASE_PAGE)))
+                } catch (_: Exception) { toast("无法打开浏览器") }
+            }
+        }
+        builder.show()
     }
 
     /** 构建单行 3 档材质选择器：固色 / 磨砂玻璃 */

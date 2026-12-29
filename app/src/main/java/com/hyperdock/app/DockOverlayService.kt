@@ -778,6 +778,7 @@ class DockOverlayService : Service(),
             return
         }
         showPanel(Mode.MAIN)
+        UpdateChecker.maybeCheck(this)
     }
 
     private fun showPanel(mode: Mode) {
