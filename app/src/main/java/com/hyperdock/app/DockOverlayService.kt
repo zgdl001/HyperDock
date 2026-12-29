@@ -129,6 +129,9 @@ class DockOverlayService : Service(),
     private var mainPanel: MainDockPanelView? = null
     private var mainPanelLp: WindowManager.LayoutParams? = null
     private var mainPanelAttached = false
+    private var quickStrip: QuickActionStrip? = null
+    private var quickStripLp: WindowManager.LayoutParams? = null
+    private var quickStripY = -1
 
     private var searchPanel: SearchPanelView? = null
     private var searchLp: WindowManager.LayoutParams? = null
@@ -204,6 +207,7 @@ class DockOverlayService : Service(),
             exec.execute {
                 try {
                     AppCatalog.refreshIfNeeded(this)
+                    refreshQuickActions()
                     val pkgs = AppCatalog.orderedApps(RootController.cached()).map { it.pkg }
                     IconBitmapCache.clearMissing()
                     IconBitmapCache.prewarm(this, pkgs, ICON_PREWARM_COUNT)
@@ -303,6 +307,7 @@ class DockOverlayService : Service(),
             }
             try {
                 AppCatalog.refreshIfNeeded(this)
+                refreshQuickActions()
             } catch (_: Throwable) {
             }
         } catch (t: Throwable) {
@@ -444,6 +449,7 @@ class DockOverlayService : Service(),
     }
 
     private fun removeMainPanel() {
+        removeQuickStrip()
         val mp = mainPanel
         if (mp != null) {
             mp.animate().cancel()
@@ -491,7 +497,7 @@ class DockOverlayService : Service(),
             cur.stop()
             touchDaemon = null
         }
-        val d = TouchDaemon(this)
+        val d = TouchDaemon(this).apply { sendCornerMask(SettingsActivity.cornerMask(this@DockOverlayService)) }
         d.listener = object : TouchDaemon.Listener {
             override fun onCornerSwipe(left: Boolean) {
                 this@DockOverlayService.onSwipeUp(left)
@@ -527,10 +533,11 @@ class DockOverlayService : Service(),
         }
     }
 
-    fun applyTouchDaemonEnabled(enabled: Boolean) {
-        touchDaemonEnabled = enabled
-        if (enabled) {
+    fun applyCornerMask(mask: Int) {
+        touchDaemonEnabled = mask != 0
+        if (touchDaemonEnabled) {
             startTouchDaemon()
+            touchDaemon?.sendCornerMask(mask)
         } else {
             cleanupTouchDaemon()
             Log.i(TAG, "built-in corner gesture disabled, grab released")
@@ -607,6 +614,7 @@ class DockOverlayService : Service(),
     // ---------------------------------------------------------------- 呼出 / 收起
 
     private fun onSwipeUp(leftSide: Boolean) {
+        if ((SettingsActivity.cornerMask(this) and (if (leftSide) 1 else 2)) == 0) return
         val cfg = resources.configuration
         if (cfg.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             toast("横屏暂不支持 Dock，请竖屏使用")
@@ -633,6 +641,11 @@ class DockOverlayService : Service(),
     }
 
     private fun syncDockGuard() {
+        // Optional UI must never bring down normal app switching or guard handling.
+        try { syncQuickStrip() } catch (t: Throwable) {
+            Log.w(TAG, "quick-strip layout failed", t)
+            removeQuickStrip()
+        }
         val tm = touchDaemon ?: return
         if (!guardActive() || !windowOnScreen || state != State.SHOWN) {
             clearGuard()
@@ -663,7 +676,8 @@ class DockOverlayService : Service(),
         val baseX = tmpLoc[0] - mp.translationX.roundToInt()
         val baseY = tmpLoc[1] - mp.translationY.roundToInt()
         val sheetTop = (baseY + mp.sheetTopPx()).coerceAtMost(baseY + mp.height)
-        guardRect.set(baseX, sheetTop, baseX + mp.width, baseY + mp.height)
+        val guardTop = if (quickStrip != null && quickStripY >= 0) minOf(sheetTop, quickStripY) else sheetTop
+        guardRect.set(baseX, guardTop, baseX + mp.width, baseY + mp.height)
         if (guardRect.isEmpty) {
             clearGuard()
             return
@@ -676,6 +690,77 @@ class DockOverlayService : Service(),
             guardRect.bottom.toFloat()
         )
         Log.i(TAG, "main guard [${guardRect.left},${guardRect.top}]-[${guardRect.right},${guardRect.bottom}]")
+    }
+
+    // Independent shortcut strip: follows the Dock's measured top edge without changing its grid.
+    private fun removeQuickStrip() {
+        val strip = quickStrip ?: return
+        quickStrip = null
+        quickStripLp = null
+        quickStripY = -1
+        strip.animate().cancel()
+        detachView("quick-strip", strip)
+    }
+
+    private fun syncQuickStrip() {
+        val mp = mainPanel
+        if (state != State.SHOWN || panelMode != Mode.MAIN || !mainPanelAttached ||
+            mp == null || !mp.isAttachedToWindow || mp.height <= 0) {
+            removeQuickStrip()
+            return
+        }
+        val apps = QuickShortcuts.selectedApps(this)
+        if (apps.isEmpty()) {
+            removeQuickStrip()
+            return
+        }
+        mp.getLocationOnScreen(tmpLoc)
+        val baseY = tmpLoc[1] - mp.translationY.roundToInt()
+        val height = dp(QuickActionStrip.HEIGHT_DP)
+        val top = baseY - height
+        if (top < 0) {
+            removeQuickStrip()
+            return
+        }
+        val existing = quickStrip
+        if (existing != null) {
+            existing.render(apps, currentPalette, screenWidth())
+            val lp = quickStripLp ?: return
+            if (quickStripY != top) {
+                lp.y = top
+                try {
+                    win().updateViewLayout(existing, lp)
+                    quickStripY = top
+                } catch (t: Throwable) {
+                    Log.w(TAG, "quick-strip reposition failed", t)
+                    removeQuickStrip()
+                }
+            }
+            return
+        }
+        val strip = QuickActionStrip(this, { onTap(it) }, { hideDock() }, { resetAutoHide() })
+        strip.render(apps, currentPalette, screenWidth())
+        val lp = lpOf(WindowManager.LayoutParams.MATCH_PARENT, height,
+            Gravity.TOP or Gravity.START, panelFlags()).apply {
+            y = top
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) fitInsetsTypes = 0
+        }
+        // Optional UI must fail closed, with no delayed add/retry after the Dock hides.
+        try {
+            try {
+                win().addView(strip, lp)
+            } catch (t: Throwable) {
+                if (lp.type != WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) throw t
+                lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                win().addView(strip, lp)
+            }
+            quickStrip = strip
+            quickStripLp = lp
+            quickStripY = top
+        } catch (t: Throwable) {
+            Log.w(TAG, "quick-strip attach failed; keeping normal Dock usable", t)
+            if (strip.isAttachedToWindow) detachView("quick-strip", strip)
+        }
     }
 
     private fun guardActive(): Boolean = showUseGuard
@@ -909,6 +994,7 @@ class DockOverlayService : Service(),
         exec.execute {
             try {
                 AppCatalog.refreshIfNeeded(this)
+                refreshQuickActions()
                 val ordered = AppSorter.sort(this, AppCatalog.orderedApps(RootController.cached()))
                 IconBitmapCache.clearMissing()
                 IconBitmapCache.prewarm(this, ordered.map { it.pkg }, ICON_PREWARM_COUNT)
@@ -930,6 +1016,7 @@ class DockOverlayService : Service(),
         exec.execute {
             try {
                 AppCatalog.refreshIfNeeded(this, true)
+                refreshQuickActions(true)
                 val list = RootController.refresh(this, 60)
                 val ordered = AppSorter.sort(this, AppCatalog.orderedApps(list))
                 IconBitmapCache.clearMissing()
@@ -949,7 +1036,7 @@ class DockOverlayService : Service(),
 
     private fun refreshSearchCandidates() {
         val sp = searchPanel ?: return
-        sp.candidates = AppCatalog.search(sp.query, sp.t9Mode, RootController.cached())
+        sp.candidates = (if (sp.query.isBlank()) emptyList() else QuickShortcuts.selectedApps(this, sp.query)) + AppCatalog.search(sp.query, sp.t9Mode, RootController.cached())
     }
 
     private fun animateIn(views: List<View>) {
@@ -1007,6 +1094,7 @@ class DockOverlayService : Service(),
 
     /** 拖拽期间隐去卡片与局部模糊但保留窗口挂载，确保触摸流不断开 */
     private fun concealInstant() {
+        removeQuickStrip()
         animator?.cancel()
         animator = null
         mainPanel?.animate()?.cancel()
@@ -1041,7 +1129,18 @@ class DockOverlayService : Service(),
         }
     }
 
+    private fun refreshQuickActions(force: Boolean = false) {
+        QuickShortcuts.refreshAsync(this, force) {
+            ui.post {
+                if (state == State.SHOWN) {
+                    if (panelMode == Mode.MAIN) syncDockGuard() else refreshSearchCandidates()
+                }
+            }
+        }
+    }
+
     private fun ensureFreshData() {
+        refreshQuickActions()
         val age = RootController.cacheAgeMs()
         barRefreshIfStale(age > if (DockAccessibilityService.isConnected()) 15_000L else STALE_MS)
     }
@@ -1085,6 +1184,12 @@ class DockOverlayService : Service(),
     // ---------------------------------------------------------------- 面板回调
 
     override fun onTap(app: RootController.RecentApp) {
+        if (QuickShortcuts.isShortcut(app)) {
+            val opened = QuickShortcuts.launch(this, app)
+            hideDock()
+            if (!opened) toast("快捷启动失败：${app.label}，应用版本可能不支持")
+            return
+        }
         Log.i(TAG, "tap ${app.pkg} taskId=${app.taskId}")
         hideDock()
         val exec = io ?: return
@@ -1179,7 +1284,7 @@ class DockOverlayService : Service(),
 
     override fun onQueryChanged(query: String, t9Mode: Boolean) {
         val sp = searchPanel ?: return
-        sp.candidates = AppCatalog.search(query, t9Mode, RootController.cached())
+        sp.candidates = (if (query.isBlank()) emptyList() else QuickShortcuts.selectedApps(this, query)) + AppCatalog.search(query, t9Mode, RootController.cached())
         resetAutoHide()
     }
 
@@ -1189,6 +1294,7 @@ class DockOverlayService : Service(),
     }
 
     override fun onDragStart(app: RootController.RecentApp, rawX: Float, rawY: Float) {
+        if (QuickShortcuts.isShortcut(app)) return
         state = State.DRAGGING
         scheduleAutoHide(0L)
         draggedApp = app

@@ -59,6 +59,8 @@ class TouchDaemon(private val context: Context) {
     /** 最近一次息屏/锁屏暂停状态：守护进程刚拉起 / 重启后据此立即同步下发 */
     @Volatile
     private var paused = false
+    @Volatile
+    private var cornerMask = 3
 
     /** 看门狗：daemon 意外退出后按退避重启，最多 6 次 */
     private var restarts = 0
@@ -132,7 +134,7 @@ class TouchDaemon(private val context: Context) {
             return
         }
 
-        val cmd = "exec $bin $w $h $mx $my"
+        val cmd = "exec $bin $w $h $mx $my $cornerMask"
         Log.i(TAG, "hd_touchd launching: $cmd")
         val pb = ProcessBuilder("su", "-c", cmd)
         try {
@@ -142,6 +144,7 @@ class TouchDaemon(private val context: Context) {
         val p = pb.start()
         proc = p
         stdin = BufferedOutputStream(p.outputStream)
+        writeLine("CORNERS $cornerMask\n")
         if (paused) writeLine("PAUSE 1\n")
         absMaxX = mx
         absMaxY = my
@@ -179,6 +182,11 @@ class TouchDaemon(private val context: Context) {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    fun sendCornerMask(mask: Int) {
+        cornerMask = mask and 3
+        writeLine("CORNERS $cornerMask\n")
     }
 
     fun sendGuard(on: Boolean, l: Float, t: Float, r: Float, b: Float) {

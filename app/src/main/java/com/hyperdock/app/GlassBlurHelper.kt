@@ -29,7 +29,7 @@ import kotlin.math.roundToInt
 object GlassBlurHelper {
 
     private const val TAG = "HyperDock"
-    private val unlockAttempted = AtomicBoolean(false)
+    // Never change device-wide hidden API policy; if unavailable, keep the app-local glass tint.
     private val firstProbeLogged = AtomicBoolean(false)
 
     /** 反射方法缓存（首次成功后永久复用，零额外反射查找开销） */
@@ -82,7 +82,7 @@ object GlassBlurHelper {
                 if (firstProbeLogged.compareAndSet(false, true)) {
                     Log.w(TAG, "localBlur failed: ${t.javaClass.simpleName}: ${t.message}", t)
                 }
-                ensureHiddenApiUnlockedAsync()
+                // Keep the selected tint/scrim; do not alter global Android settings.
                 null
             }
         }
@@ -102,19 +102,6 @@ object GlassBlurHelper {
                 null
             }
         }
-    }
-
-    /** 兜底解锁 Android hidden_api_policy（仅触发一次，重启进程后永久生效） */
-    private fun ensureHiddenApiUnlockedAsync() {
-        if (!unlockAttempted.compareAndSet(false, true)) return
-        Thread({
-            try {
-                val ok = RootShell.run("settings put global hidden_api_policy 1")
-                Log.i(TAG, "localBlur hidden_api_policy unlock attempt -> $ok")
-            } catch (t: Throwable) {
-                Log.w(TAG, "localBlur hidden_api_policy unlock failed: ${t.javaClass.simpleName}")
-            }
-        }, "hyperdock-blur-unlock").start()
     }
 
     /** 单个独立局部模糊区域的生命周期与同步绘制封装 */

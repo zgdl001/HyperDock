@@ -2,6 +2,7 @@ package com.hyperdock.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -27,6 +28,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.roundToInt
+import java.lang.ref.WeakReference
 
 /**
  * 正式版设置页（V1.8）：
@@ -42,11 +44,19 @@ class SettingsActivity : Activity() {
 
         const val PREFS = "hyperdock_prefs"
         const val KEY_TOUCH_DAEMON = "touch_daemon_enabled"
+        const val KEY_TOUCH_LEFT = "touch_left_enabled"
+        const val KEY_TOUCH_RIGHT = "touch_right_enabled"
 
         @JvmStatic
-        fun touchDaemonEnabled(ctx: Context): Boolean =
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(KEY_TOUCH_DAEMON, true)
+        fun cornerMask(ctx: Context): Int {
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val legacy = prefs.getBoolean(KEY_TOUCH_DAEMON, true)
+            return (if (prefs.getBoolean(KEY_TOUCH_LEFT, legacy)) 1 else 0) or
+                (if (prefs.getBoolean(KEY_TOUCH_RIGHT, legacy)) 2 else 0)
+        }
+
+        @JvmStatic
+        fun touchDaemonEnabled(ctx: Context): Boolean = cornerMask(ctx) != 0
     }
 
     private data class PermRow(
@@ -58,6 +68,8 @@ class SettingsActivity : Activity() {
 
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var palette: DockTheme.Palette
+    private var shortcutDialog: AlertDialog? = null
+    private var shortcutGeneration = 0L
 
     private lateinit var scrollView: ScrollView
     private lateinit var tvAppName: TextView
@@ -97,7 +109,6 @@ class SettingsActivity : Activity() {
 
     private lateinit var tvBlockedDesc: TextView
     private lateinit var tvBlockedArrow: TextView
-    private lateinit var swTouch: Switch
     private lateinit var tvHint: TextView
 
     private var okColor = 0xFF34C759.toInt()
@@ -138,6 +149,103 @@ class SettingsActivity : Activity() {
         applyThemeColors()
     }
 
+    override fun onDestroy() {
+        shortcutGeneration++
+        shortcutDialog?.dismiss()
+        shortcutDialog = null
+        super.onDestroy()
+    }
+
+    /** Native multi-choice dialog in the existing Settings Activity; no new Activity,
+     * shared Drawable instances, app-specific row inflation, or launch/task transition. */
+    private fun openShortcutSettings(force: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        shortcutDialog?.dismiss()
+        val generation = ++shortcutGeneration
+        val existing = QuickShortcuts.all()
+        if (!force && existing.isNotEmpty()) {
+            showShortcutChoices(existing)
+            return
+        }
+
+        val loading = try {
+            AlertDialog.Builder(this)
+                .setTitle("快捷启动")
+                .setMessage("正在查找应用提供的快捷方式…")
+                .setNegativeButton("取消", null)
+                .create().also { dialog ->
+                    shortcutDialog = dialog
+                    dialog.setOnDismissListener {
+                        if (shortcutDialog === dialog) {
+                            shortcutDialog = null
+                            shortcutGeneration++
+                        }
+                    }
+                    dialog.show()
+                }
+        } catch (t: Throwable) {
+            Log.e(TAG, "shortcut loading dialog failed", t)
+            toast("暂时无法打开快捷启动设置")
+            return
+        }
+        // Only retain app context and a weak Activity reference during the background scan.
+        val context = applicationContext
+        val owner = WeakReference(this)
+        Thread({
+            val failure = runCatching { QuickShortcuts.refreshIfNeeded(context, force) }.exceptionOrNull()
+            if (failure != null) Log.e(TAG, "shortcut catalog dialog refresh failed", failure)
+            Handler(Looper.getMainLooper()).post {
+                owner.get()?.finishShortcutLoading(generation, failure == null)
+            }
+        }, "hd-shortcut-settings").start()
+    }
+
+    private fun finishShortcutLoading(generation: Long, refreshed: Boolean) {
+        if (isFinishing || isDestroyed || generation != shortcutGeneration) return
+        val loading = shortcutDialog
+        shortcutDialog = null
+        loading?.dismiss()
+        val entries = QuickShortcuts.all()
+        if (!refreshed && entries.isEmpty()) {
+            toast("暂时无法读取快捷方式，请重试")
+            return
+        }
+        showShortcutChoices(entries)
+    }
+
+    private fun showShortcutChoices(entries: List<QuickShortcuts.Entry>) {
+        if (isFinishing || isDestroyed) return
+        try {
+            val builder = AlertDialog.Builder(this).setTitle("快捷启动")
+                .setPositiveButton("完成", null)
+                .setNeutralButton("刷新") { _, _ -> ui.post { openShortcutSettings(true) } }
+            if (entries.isEmpty()) {
+                builder.setMessage("未找到可用的应用快捷方式。部分应用仅支持系统桌面调用。")
+            } else {
+                val labels = entries.map {
+                    it.label.replace('\n', ' ').take(80) +
+                        if (it.compatibility) "（兼容入口）" else ""
+                }.toTypedArray()
+                val checked = BooleanArray(entries.size) { QuickShortcuts.isSelected(this, entries[it].id) }
+                builder.setMultiChoiceItems(labels, checked) { dialog, index, enabled ->
+                    if (index !in entries.indices) return@setMultiChoiceItems
+                    if (!QuickShortcuts.setSelected(this, entries[index].id, enabled)) {
+                        (dialog as? AlertDialog)?.listView?.setItemChecked(index, !enabled)
+                        toast("设置未能保存")
+                    }
+                }
+            }
+            val dialog = builder.create()
+            shortcutDialog = dialog
+            dialog.setOnDismissListener { if (shortcutDialog === dialog) shortcutDialog = null }
+            dialog.show()
+            Log.i(TAG, "shortcut settings dialog ready: ${entries.size} entries")
+        } catch (t: Throwable) {
+            Log.e(TAG, "shortcut selection dialog failed", t)
+            toast("暂时无法显示快捷启动设置")
+        }
+    }
+
     private fun buildUi() {
         scrollView = ScrollView(this).apply {
             isFillViewport = true
@@ -161,7 +269,11 @@ class SettingsActivity : Activity() {
         primaryTexts.add(tvAppName)
 
         tvVersionBadge = TextView(this).apply {
-            text = "V2.5.3"
+            text = "V" + runCatching {
+                @Suppress("DEPRECATION")
+                this@SettingsActivity.packageManager.getPackageInfo(this@SettingsActivity.packageName, 0)
+                    .versionName.orEmpty().ifBlank { "2.5.6" }
+            }.getOrDefault("2.5.6")
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(8), dp(3), dp(8), dp(3))
@@ -331,59 +443,83 @@ class SettingsActivity : Activity() {
 
         addDivider(prefCard)
 
-        // 内置底角手势
-        val touchRow = LinearLayout(this).apply {
+        // 快捷启动
+        val shortcutRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(2))
+            setPadding(0, dp(4), 0, dp(4))
+            setOnClickListener {
+                openShortcutSettings()
+            }
         }
-        val touchCol = LinearLayout(this).apply {
+        val shortcutCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val tvTouchTitle = TextView(this).apply {
-            text = getString(R.string.touch_daemon_title)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = Typeface.DEFAULT_BOLD
+        shortcutCol.addView(makeRowTitle("快捷启动"))
+        val shortcutHint = makeSubHint().apply { text = "管理应用内快捷方式，显示在 Dock 上方" }
+        shortcutCol.addView(shortcutHint)
+        val shortcutArrow = TextView(this).apply {
+            text = "›"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setPadding(dp(8), 0, dp(2), 0)
         }
-        primaryTexts.add(tvTouchTitle)
-        val tvTouchDesc = TextView(this).apply {
-            text = "默认开启：左右下角斜滑秒弹（空闲 0% CPU，锁屏自动暂停不挡相机）；关闭后改由外部手势唤起"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(2) }
-        }
-        secondaryTexts.add(tvTouchDesc)
-        touchCol.addView(tvTouchTitle)
-        touchCol.addView(tvTouchDesc)
-
-        val enabled = touchDaemonEnabled(this)
-        DockOverlayService.touchDaemonEnabled = enabled
-        swTouch = Switch(this).apply {
-            isChecked = enabled
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(10) }
-            setOnCheckedChangeListener { _: CompoundButton, checked: Boolean ->
-                getSharedPreferences(PREFS, MODE_PRIVATE)
-                    .edit().putBoolean(KEY_TOUCH_DAEMON, checked).apply()
-                DockOverlayService.touchDaemonEnabled = checked
-                val svc = DockOverlayService.current()
-                if (svc != null) {
-                    svc.applyTouchDaemonEnabled(checked)
-                    toast(if (checked) "内置底角手势已启用" else "内置底角手势已关闭")
-                } else {
-                    toast(if (checked) "将在启动悬浮层时启用内置底角手势" else "内置底角手势已关闭")
-                }
-                refresh()
+        secondaryTexts.add(shortcutArrow)
+        shortcutRow.addView(shortcutCol)
+        shortcutRow.addView(shortcutArrow)
+        prefCard.addView(shortcutRow)
+        addDivider(prefCard)
+        // 内置底角手势：单侧关闭时，该侧触摸原样透传，供系统或第三方使用。
+        fun addCornerSwitch(title: String, bit: Int, key: String) {
+            val touchRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(2))
             }
+            val touchCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val tvTouchTitle = TextView(this).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            primaryTexts.add(tvTouchTitle)
+            val tvTouchDesc = TextView(this).apply {
+                text = "向上斜滑唤出 Dock；关闭后此侧可使用系统或第三方手势"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+            }
+            secondaryTexts.add(tvTouchDesc)
+            touchCol.addView(tvTouchTitle)
+            touchCol.addView(tvTouchDesc)
+
+            val swTouch = Switch(this).apply {
+                isChecked = (cornerMask(this@SettingsActivity) and bit) != 0
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(10) }
+                setOnCheckedChangeListener { _: CompoundButton, checked: Boolean ->
+                    getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .edit().putBoolean(key, checked).apply()
+                    val mask = cornerMask(this@SettingsActivity)
+                    DockOverlayService.touchDaemonEnabled = mask != 0
+                    DockOverlayService.current()?.applyCornerMask(mask)
+                    refresh()
+                }
+            }
+            touchRow.addView(touchCol)
+            touchRow.addView(swTouch)
+            prefCard.addView(touchRow)
         }
-        touchRow.addView(touchCol)
-        touchRow.addView(swTouch)
-        prefCard.addView(touchRow)
+        addCornerSwitch("左下角手势", 1, KEY_TOUCH_LEFT)
+        addDivider(prefCard)
+        addCornerSwitch("右下角手势", 2, KEY_TOUCH_RIGHT)
 
         // ===== 卡片 3：环境与权限 =====
         addSectionTitle(content, "环境与权限")

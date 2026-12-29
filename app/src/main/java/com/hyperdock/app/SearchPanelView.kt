@@ -201,7 +201,7 @@ class SearchPanelView(context: Context) : View(context) {
     private val longPressDigitMs = 300L
 
     private val longPressRunnable = Runnable {
-        if (mode == Mode.NONE && activeCand in candidates.indices) {
+        if (mode == Mode.NONE && activeCand in candidates.indices && !QuickShortcuts.isShortcut(candidates[activeCand])) {
             mode = Mode.DRAG
             pressedCand = -1
             invalidate()

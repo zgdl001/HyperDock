@@ -107,6 +107,7 @@ static float g_down_px = 0, g_down_py = 0;
 static long long g_down_ms = 0;
 static int g_in_corner = 0;      /* 起手是否在角区 */
 static int g_left_side = 0;
+static int g_corner_mask = 3; /* 1 left, 2 right; disabled sides pass through */
 static int g_guard_on = 0;
 static int g_paused = 0;         /* 息屏/锁屏暂停：不判底角、不判 GUARD，纯直通 */
 static float g_gL = 0, g_gT = 0, g_gR = 0, g_gB = 0;
@@ -287,7 +288,8 @@ static void reset_gesture(void) {
 
 static int in_corner(float px, float py) {
     if (py < g_screen_h * CORNER_TOP_F) return 0;
-    return px < g_screen_w * CORNER_SIDE_F || px > g_screen_w * (1.0f - CORNER_SIDE_F);
+    return ((g_corner_mask & 1) && px < g_screen_w * CORNER_SIDE_F) ||
+           ((g_corner_mask & 2) && px > g_screen_w * (1.0f - CORNER_SIDE_F));
 }
 
 static int in_guard(float px, float py) {
@@ -554,6 +556,11 @@ static void parse_cmd(char *line) {
         g_stop = 1;
         return;
     }
+    if (!strncmp(line, "CORNERS ", 8)) {
+        int mask = 3;
+        if (sscanf(line, "CORNERS %d", &mask) == 1) g_corner_mask = mask & 3;
+        return;
+    }
     if (!strncmp(line, "PAUSE", 5)) {
         int v = 0;
         if (sscanf(line, "PAUSE %d", &v) == 1) {
@@ -593,6 +600,7 @@ int main(int argc, char **argv) {
         g_screen_h = atoi(argv[2]);
         g_abs_max_x = atoi(argv[3]);
         g_abs_max_y = atoi(argv[4]);
+        if (argc >= 6) g_corner_mask = atoi(argv[5]) & 3;
     }
     if (g_screen_w > 0) g_sx = (float)g_abs_max_x / (float)g_screen_w;
     if (g_screen_h > 0) g_sy = (float)g_abs_max_y / (float)g_screen_h;
