@@ -2,6 +2,10 @@ package com.hyperdock.app
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Shader
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -26,7 +30,7 @@ import kotlin.math.roundToInt
  *   1) 仅顶部 28dp 圆角 + 柔和微阴影 + 单层细腻高光亮边（移除刺眼外黑线）；
  *   2) 候选应用栏（86dp，OverScroller 横滑 + 长按 185ms 拖出）；
  *   3) 胶囊搜索输入条（48dp，放大镜 + 查询词 + 静态光标 + × + ∨ 收起返回主抽屉）；
- *   4) 4 行全宽键盘（实测 1000015605.jpg 修长比例：键高 56dp / 行距 12dp / 水平间距 5.5dp / 圆角 8.5dp；
+ *   4) 4 行全宽键盘（键高 58dp / 行距 6dp / 圆角 9dp；底部增加拇指触达留白，短屏自适应回退；
  *      底排「9键」与「打开」严格等宽对称；26 键不含多余 ∨ 键；顶排 Q–P 长按 300ms 输数字）；
  *   5) 宿主窗口停在系统手势小白条上方，绝不遮挡小白条。
  */
@@ -68,6 +72,9 @@ class SearchPanelView(context: Context) : View(context) {
                 field.indices.all { field[it].pkg == value[it].pkg && field[it].taskId == value[it].taskId }
             if (same) return
             field = value
+            removeCallbacks(longPressRunnable)
+            activeCand = -1
+            pressedCand = -1
             shortLabelCache.clear()
             scroller.abortAnimation()
             removeCallbacks(flingCandRunnable)
@@ -80,16 +87,21 @@ class SearchPanelView(context: Context) : View(context) {
 
     private val appCtx = context.applicationContext
     private val topShadowDp = 12f          // 与 MainDockPanelView 一致的柔和微阴影透明留白
-    private val outerRadiusDp = 28f        // 与主抽屉严格统一顶部 28dp 双圆角
-    private val candHDp = 84f
+    private val outerRadiusDp = DockTheme.TOP_SHEET_RADIUS_DP        // 与主抽屉严格统一顶部 28dp 双圆角
+    private val candHDp = 87f
+    private val candTopPadDp = 13f
+    private val candSidePadDp = 8f
     private val inputHDp = 48f
     private val kbTopPadDp = 8f
-    private val keyRowHDp = 56f            // V2.0 tuner: keyHeightDp = 56
+    private val keyRowHDp = 58f
+    private val minKeyRowHDp = 42f
     private val keyGapXDp = 6f             // V2.0 tuner: equalGapLocked gapXDp = 6
     private val keyGapYDp = 6f             // V2.0 tuner: equalGapLocked gapYDp = 6
-    private val keyCornerRadiusDp = 6f     // V2.0 tuner: cornerRadiusDp = 6
+    private val keyCornerRadiusDp = 9f
     private val sideBtnWidthDp = 75f       // V2.0 tuner: sideButtonWidthDp = 75 (9键/打开对称)
-    private val kbBottomPadDp = 8f
+    // Keep the full-width sheet anchored; raise the interactive keyboard above the thumb's lowest reach.
+    private val kbBottomPadDp = 36f
+    private val minKbBottomPadDp = 8f
     private val defaultBottomSafeDp = 24f
     private val minBottomSafeDp = 20f
     private val gesturePillWDp = 134f
@@ -101,6 +113,7 @@ class SearchPanelView(context: Context) : View(context) {
             if (field == value) return
             field = value
             requestLayout()
+            rebuildKeys(width.toFloat(), height.toFloat())
             invalidate()
         }
 
@@ -162,6 +175,12 @@ class SearchPanelView(context: Context) : View(context) {
     private val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val queryPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.LEFT }
     private val clipPath = Path()
+    private val candidateClip = Path()
+    private val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
+    private var fadeWidth = 0f
+    private var fadeForWidth = -1f
+    private var leftFade: LinearGradient? = null
+    private var rightFade: LinearGradient? = null
     private val borderPath = Path()
     private val tmp = RectF()
 
@@ -294,6 +313,7 @@ class SearchPanelView(context: Context) : View(context) {
         if (nextBottom != navBottomInsetPx) {
             navBottomInsetPx = nextBottom
             requestLayout()
+            rebuildKeys(width.toFloat(), height.toFloat())
             invalidate()
         }
         return super.onApplyWindowInsets(insets)
@@ -312,15 +332,26 @@ class SearchPanelView(context: Context) : View(context) {
         } else {
             MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast(screenW)
         }
-        val sheetH = (dp(candHDp + inputHDp + kbTopPadDp + keyRowHDp * 4f + keyGapYDp * 3f + kbBottomPadDp) + bottomSafePx()).roundToInt()
-        val maxSafeSheetH = (resources.displayMetrics.heightPixels * 0.60f).roundToInt()
-        val clampedSheetH = sheetH.coerceAtMost(maxSafeSheetH.coerceAtLeast(dp(330f).roundToInt()))
-        setMeasuredDimension(w, clampedSheetH + dp(topShadowDp).roundToInt())
+        val density = resources.displayMetrics.density
+        val sheetH = SearchKeyboardLayout.sheetHeightPx(
+            displayHeightPx = resources.displayMetrics.heightPixels.toFloat(),
+            density = density,
+            safeBottomPx = bottomSafePx(),
+            fixedHeaderDp = candHDp + inputHDp + kbTopPadDp,
+            gapDp = keyGapYDp,
+            targetRowDp = keyRowHDp,
+            minRowDp = minKeyRowHDp,
+            targetBottomDp = kbBottomPadDp,
+            minBottomDp = minKbBottomPadDp,
+            shadowDp = topShadowDp
+        )
+        setMeasuredDimension(w, sheetH.roundToInt() + dp(topShadowDp).roundToInt())
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         shortLabelCache.clear()
+        candOffsetX = candOffsetX.coerceIn(0f, candMaxOffsetX())
         val sTop = dp(topShadowDp).coerceAtMost((h * 0.15f).coerceAtLeast(0f))
         sheetRect.set(0f, sTop, w.toFloat(), h.toFloat())
         rebuildInputRects(w.toFloat(), sTop)
@@ -345,9 +376,16 @@ class SearchPanelView(context: Context) : View(context) {
         if (w <= 0f || h <= 0f) return
 
         val startY = sTop + dp(candHDp + inputHDp + kbTopPadDp)
-        val availH = (h - startY - dp(kbBottomPadDp) - bottomSafePx()).coerceAtLeast(dp(168f))
         val gapY = dp(keyGapYDp)
-        val rowH = ((availH - gapY * 3f) / 4f).coerceIn(dp(42f), dp(58f))
+        val rowH = SearchKeyboardLayout.rowHeightPx(
+            availablePx = h - startY - bottomSafePx(),
+            density = resources.displayMetrics.density,
+            gapDp = keyGapYDp,
+            targetRowDp = keyRowHDp,
+            targetBottomDp = kbBottomPadDp,
+            minBottomDp = minKbBottomPadDp
+        )
+        if (rowH <= 0f) return
 
         if (!t9Mode) {
             val padX = dp(8.2f) // 411.4dp K60 下：10*34.1 + 9*6 + 2*8.2 = 411.4dp
@@ -401,7 +439,7 @@ class SearchPanelView(context: Context) : View(context) {
             val y3 = y2 + rowH + gapY
             val availBottomW = usableW - gapX * 2f
             val wSide = dp(sideBtnWidthDp).coerceAtMost(availBottomW * 0.24f)
-            val wSpace = (availBottomW - wSide * 2f).coerceAtLeast(dp(120f))
+            val wSpace = (availBottomW - wSide * 2f).coerceAtLeast(0f)
             cx = padX
 
             keys.add(Key("9键", "", "", "", "MODE_T9", RectF(cx, y3, cx + wSide, y3 + rowH), KeyKind.FUNC))
@@ -457,9 +495,16 @@ class SearchPanelView(context: Context) : View(context) {
         }
     }
 
-    private fun candMaxOffsetX(): Float {
-        val total = candidates.size * dp(candSlotWDp) + dp(16f)
-        return (total - width).coerceAtLeast(0f)
+    private fun candOriginX(): Float = SearchCandidateLayout.origin(width.toFloat(), candidates.size, dp(candSlotWDp), dp(candSidePadDp))
+    private fun candMaxOffsetX(): Float = SearchCandidateLayout.maxOffset(width.toFloat(), candidates.size, dp(candSlotWDp), dp(candSidePadDp))
+    private fun ensureCandidateFade(w: Float) {
+        val next = dp(candSidePadDp).coerceAtMost(w / 2f)
+        if (fadeForWidth == w && fadeWidth == next) return
+        fadeForWidth = w
+        fadeWidth = next
+        if (fadeWidth <= 0f) return
+        leftFade = LinearGradient(0f, 0f, fadeWidth, 0f, 0x00FFFFFF, 0xFFFFFFFF.toInt(), Shader.TileMode.CLAMP)
+        rightFade = LinearGradient(w - fadeWidth, 0f, w, 0f, 0xFFFFFFFF.toInt(), 0x00FFFFFF, Shader.TileMode.CLAMP)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -549,14 +594,22 @@ class SearchPanelView(context: Context) : View(context) {
         }
         val fm = labelPaint.fontMetrics
 
-        canvas.save()
+        val origin = candOriginX()
+        val r = dp(outerRadiusDp).coerceAtMost(minOf(w / 2f, sheetRect.height()))
+        candidateClip.reset()
+        candidateClip.addRoundRect(0f, sTop, w, sheetRect.bottom + r, r, r, Path.Direction.CW)
+        val saved = canvas.save()
+        canvas.clipPath(candidateClip)
         canvas.clipRect(0f, sTop, w, candBottom)
-
-        val startIdx = ((candOffsetX - dp(8f)) / slotW).toInt().coerceAtLeast(0)
-        val endIdx = (((candOffsetX + w) / slotW).toInt() + 1).coerceAtMost(candidates.lastIndex)
+        // Fixed narrow alpha fades apply only to the candidate layer, never the glass.
+        // The original 8dp end gutters keep the first and last resting items intact.
+        ensureCandidateFade(w)
+        val layer = if (candMaxOffsetX() > 0f && fadeWidth > 0f) canvas.saveLayer(0f, sTop, w, candBottom, null) else -1
+        val startIdx = ((candOffsetX - origin) / slotW).toInt().coerceAtLeast(0)
+        val endIdx = (((candOffsetX + w - origin) / slotW).toInt() + 1).coerceAtMost(candidates.lastIndex)
 
         for (i in startIdx..endIdx) {
-            val left = dp(8f) + i * slotW - candOffsetX
+            val left = origin + i * slotW - candOffsetX
             val right = left + slotW
             if (right < -dp(4f)) continue
             if (left > w + dp(4f)) break
@@ -564,7 +617,7 @@ class SearchPanelView(context: Context) : View(context) {
             val app = candidates[i]
             val cx = (left + right) / 2f
             val iconLeft = cx - iconSz / 2f
-            val iconTop = sTop + dp(10f)
+            val iconTop = sTop + dp(candTopPadDp)
             tmp.set(iconLeft, iconTop, iconLeft + iconSz, iconTop + iconSz)
 
             val isFirstMatch = query.isNotEmpty() && i == 0
@@ -605,7 +658,15 @@ class SearchPanelView(context: Context) : View(context) {
             canvas.drawText(shortName, cx, tmp.bottom + dp(4f) - fm.ascent, labelPaint)
         }
 
-        canvas.restore()
+        if (layer >= 0) {
+            fadePaint.shader = leftFade
+            canvas.drawRect(0f, sTop, fadeWidth, candBottom, fadePaint)
+            fadePaint.shader = rightFade
+            canvas.drawRect(w - fadeWidth, sTop, w, candBottom, fadePaint)
+            fadePaint.shader = null
+            canvas.restoreToCount(layer)
+        }
+        canvas.restoreToCount(saved)
         labelPaint.clearShadowLayer()
 
         val prefEnd = (endIdx + 4).coerceAtMost(candidates.lastIndex)
@@ -699,10 +760,15 @@ class SearchPanelView(context: Context) : View(context) {
 
     private fun drawKeyboard(canvas: Canvas, p: DockTheme.Palette) {
         val kr = dp(keyCornerRadiusDp)
-        val shadowOffset = dp(1.4f)
+        val glass = p.searchSurface.style != DockTheme.STYLE_SOLID
+        val shadowOffset = dp(if (glass) 0.8f else 1.4f)
         val canGo = candidates.isNotEmpty()
+        val readableHint = if (glass) {
+            if (p.isDark) 0xFFE9F1FD.toInt() else 0xFF28303C.toInt()
+        } else p.textSecondary
         stroke.shader = null
-        stroke.strokeWidth = dp(0.8f)
+        stroke.style = Paint.Style.STROKE
+        stroke.strokeWidth = dp(if (glass) 0.65f else 0.8f)
 
         for (k in keys) {
             val isDown = pressedKey === k
@@ -718,7 +784,9 @@ class SearchPanelView(context: Context) : View(context) {
             bg.color = when {
                 k.kind == KeyKind.GO -> when {
                     !canGo -> p.goBtnDisabledBg
-                    isDown -> p.keyPressedBg
+                    isDown && glass -> if (p.isDark) 0xE035699F.toInt() else 0xED20529B.toInt()
+                    isDown -> if (p.isDark) 0xFF35699F.toInt() else 0xFF20529B.toInt()
+                    glass -> if (p.isDark) 0xC22A5D9C.toInt() else 0xE02A63B9.toInt()
                     else -> p.accent
                 }
                 isDown -> p.keyPressedBg
@@ -728,12 +796,22 @@ class SearchPanelView(context: Context) : View(context) {
             canvas.drawRoundRect(k.rect, kr, kr, bg)
 
             if (k.kind != KeyKind.GO || !canGo) {
-                stroke.color = if (isDown && p.searchSurface.isGlassLike) p.searchSurface.strokeTopColor else p.keyStroke
+                stroke.color = if (isDown && glass) p.searchSurface.strokeTopColor else p.keyStroke
                 canvas.drawRoundRect(k.rect, kr, kr, stroke)
+            }
+            if (glass && !isDown) {
+                // A restrained top glint, not a second opaque border or per-key blur pass.
+                linePaint.color = if (p.isDark) 0x26FFFFFF else 0x65FFFFFF
+                linePaint.strokeWidth = dp(0.6f)
+                val left = k.rect.left + kr
+                val right = k.rect.right - kr
+                if (right > left) {
+                    canvas.drawLine(left, k.rect.top + dp(0.8f), right, k.rect.top + dp(0.8f), linePaint)
+                }
             }
 
             if (k.topHint.isNotEmpty()) {
-                subText.color = p.textMuted
+                subText.color = if (glass) readableHint else p.textMuted
                 subText.textSize = sp(8.5f)
                 val fmh = subText.fontMetrics
                 canvas.drawText(
@@ -761,7 +839,7 @@ class SearchPanelView(context: Context) : View(context) {
                     k.rect.centerY() - dp(6f) - (fm.ascent + fm.descent) / 2f,
                     keyText
                 )
-                subText.color = p.textSecondary
+                subText.color = readableHint
                 subText.textSize = sp(9.5f)
                 val fms = subText.fontMetrics
                 canvas.drawText(
@@ -781,7 +859,7 @@ class SearchPanelView(context: Context) : View(context) {
                     keyBoldText
                 )
             } else {
-                keyText.color = if (k.code == "SPACE") p.textSecondary else p.textPrimary
+                keyText.color = if (k.code == "SPACE") readableHint else p.textPrimary
                 keyText.textSize = when {
                     k.code == "BACK" -> sp(18f)
                     k.code == "COLLAPSE" -> sp(17f)
@@ -991,7 +1069,7 @@ class SearchPanelView(context: Context) : View(context) {
                     }
                     Mode.NONE -> {
                         val idx = candIndexAt(e.x)
-                        if (e.y < candBottom && idx >= 0 && idx == activeCand) {
+                        if (e.y >= sTop && e.y < candBottom && idx >= 0 && idx == activeCand) {
                             performClick()
                             listener?.onTapApp(candidates[idx])
                         }
@@ -1043,9 +1121,7 @@ class SearchPanelView(context: Context) : View(context) {
     }
 
     private fun candIndexAt(x: Float): Int {
-        if (candidates.isEmpty()) return -1
-        val idx = ((x - dp(8f) + candOffsetX) / dp(candSlotWDp)).toInt()
-        return if (idx in candidates.indices) idx else -1
+        return SearchCandidateLayout.indexAt(x, width.toFloat(), candidates.size, dp(candSlotWDp), dp(candSidePadDp), candOffsetX)
     }
 
     override fun onDetachedFromWindow() {

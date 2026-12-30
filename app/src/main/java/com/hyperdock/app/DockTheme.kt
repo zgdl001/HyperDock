@@ -15,6 +15,16 @@ object DockTheme {
     const val PREFS = "hyperdock_prefs"
     const val KEY_THEME_MODE = "theme_mode"
     const val KEY_KEYBOARD_T9 = "search_keyboard_t9"
+    const val TOP_SHEET_RADIUS_DP = 28f
+    const val KEY_SEARCH_OTHER_SHORTCUTS = "search_other_shortcuts"
+
+    fun searchOtherShortcuts(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SEARCH_OTHER_SHORTCUTS, false)
+
+    fun setSearchOtherShortcuts(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_SEARCH_OTHER_SHORTCUTS, enabled).apply()
+    }
     const val KEY_GLASS_STYLE = "glass_style"
 
     const val KEY_PANEL_STYLE = "panel_material_style"
@@ -305,20 +315,18 @@ object DockTheme {
                 kbPanelBg = searchSpec.fillColor,
                 keyBg = when {
                     panelStyle == STYLE_SOLID -> 0xFF2B3245.toInt()
-                    isGlass -> 0xC4202636.toInt()
-                    blurActive -> 0xDB2E364B.toInt()
-                    else -> 0xD6293044.toInt()
+                    blurActive -> 0xA6303B4B.toInt()
+                    else -> 0x963D485A.toInt()
                 },
                 keyFuncBg = when {
                     panelStyle == STYLE_SOLID -> 0xFF1F2434.toInt()
-                    isGlass -> 0xB8151A26.toInt()
-                    blurActive -> 0xCF1F2536.toInt()
-                    else -> 0xC91C2232.toInt()
+                    blurActive -> 0xAD202B3C.toInt()
+                    else -> 0x781F2536.toInt()
                 },
-                keyPressedBg = 0xFF465373.toInt(),
-                keyStroke = 0x30FFFFFF,
-                keyShadow = 0x48000000,
-                goBtnDisabledBg = if (panelStyle == STYLE_SOLID) 0xFF242A3B.toInt() else 0xD0242A3B.toInt()
+                keyPressedBg = if (panelStyle == STYLE_SOLID) 0xFF465373.toInt() else 0xC04B5B75.toInt(),
+                keyStroke = if (panelStyle == STYLE_SOLID) 0x30FFFFFF else 0x28FFFFFF,
+                keyShadow = if (panelStyle == STYLE_SOLID) 0x48000000 else 0x15000000,
+                goBtnDisabledBg = if (panelStyle == STYLE_SOLID) 0xFF242A3B.toInt() else 0x84242A3B.toInt()
             )
         } else {
             Palette(
@@ -352,26 +360,24 @@ object DockTheme {
                 inputBg = when {
                     panelStyle == STYLE_SOLID -> 0xFFFFFFFF.toInt()
                     isGlass -> 0x7AFFFFFF.toInt()
-                    blurActive -> 0xD8FFFFFF.toInt()
-                    else -> 0xE2FFFFFF.toInt()
+                    blurActive -> 0xA8FFFFFF.toInt()
+                    else -> 0xB8FFFFFF.toInt()
                 },
                 kbPanelBg = searchSpec.fillColor,
                 keyBg = when {
                     panelStyle == STYLE_SOLID -> 0xFFFFFFFF.toInt()
-                    isGlass -> 0xD6FFFFFF.toInt()
-                    blurActive -> 0xEBFFFFFF.toInt()
-                    else -> 0xE6FFFFFF.toInt()
+                    blurActive -> 0x80FFFFFF.toInt()
+                    else -> 0x99FFFFFF.toInt()
                 },
                 keyFuncBg = when {
                     panelStyle == STYLE_SOLID -> 0xFFD4D9E3.toInt()
-                    isGlass -> 0xC4CDD4E2.toInt()
-                    blurActive -> 0xD9D4DAE6.toInt()
-                    else -> 0xD4D2D8E4.toInt()
+                    blurActive -> 0x82D6DDE9.toInt()
+                    else -> 0x70C9D1E0.toInt()
                 },
-                keyPressedBg = 0xFFCBD5EA.toInt(),
-                keyStroke = 0x24000000,
-                keyShadow = 0x22000000,
-                goBtnDisabledBg = if (panelStyle == STYLE_SOLID) 0xFFDCE1EA.toInt() else 0xE0DCE1EA.toInt()
+                keyPressedBg = if (panelStyle == STYLE_SOLID) 0xFFCBD5EA.toInt() else 0xB0CBD5EA.toInt(),
+                keyStroke = if (panelStyle == STYLE_SOLID) 0x24000000 else 0x1D243249,
+                keyShadow = if (panelStyle == STYLE_SOLID) 0x22000000 else 0x0D000000,
+                goBtnDisabledBg = if (panelStyle == STYLE_SOLID) 0xFFDCE1EA.toInt() else 0x78CED7E4.toInt()
             )
         }
     }

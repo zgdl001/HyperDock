@@ -88,7 +88,7 @@ class MainDockPanelView(context: Context) : View(context) {
 
     // ===== V2.5.2 贴底全宽半屏抽屉与悬浮底栏规格 =====
     private val topShadowDp = 12f          // 柔和微阴影透明留白区（点击视为抽屉外）
-    private val outerRadiusDp = 28f        // 仅顶部双圆角
+    private val outerRadiusDp = DockTheme.TOP_SHEET_RADIUS_DP        // 仅顶部双圆角
     private val padXDp = 18.5f             // 411.4dp 屏宽下：5*58 + 4*21.1 + 2*18.5 = 411.4dp
     private val topAreaHDp = 0f            // 网格直达抽屉顶边 28dp 圆角裁剪线
     private val gridTopPadDp = 22f         // 静止时首行图标留白保持 22dp，滚动时可滑至顶边

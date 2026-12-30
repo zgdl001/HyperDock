@@ -234,6 +234,8 @@ class SettingsActivity : Activity() {
                     if (!QuickShortcuts.setSelected(this, entries[index].id, enabled)) {
                         (dialog as? AlertDialog)?.listView?.setItemChecked(index, !enabled)
                         toast("设置未能保存")
+                    } else {
+                        DockOverlayService.current()?.refreshSearchCandidates()
                     }
                 }
             }
@@ -401,6 +403,29 @@ class SettingsActivity : Activity() {
         kbBar.addView(segKb26)
         kbBar.addView(segKbT9)
         prefCard.addView(kbBar)
+
+        addDivider(prefCard)
+        val searchShortcutRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        val searchShortcutCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        searchShortcutCol.addView(makeRowTitle("搜索其他快捷方式"))
+        searchShortcutCol.addView(makeSubHint().apply { text = "开启后可搜索未添加到 Dock 快捷栏的应用快捷方式" })
+        searchShortcutRow.addView(searchShortcutCol)
+        searchShortcutRow.addView(Switch(this).apply {
+            contentDescription = "搜索其他快捷方式"
+            isChecked = DockTheme.searchOtherShortcuts(this@SettingsActivity)
+            setOnCheckedChangeListener { _, checked ->
+                DockTheme.setSearchOtherShortcuts(this@SettingsActivity, checked)
+                DockOverlayService.current()?.refreshSearchCandidates()
+            }
+        })
+        prefCard.addView(searchShortcutRow)
 
         addDivider(prefCard)
 

@@ -432,6 +432,18 @@ object QuickShortcuts {
         }.map { RootController.RecentApp(it.id, it.dockLabel, it.component, it.icon, -1) }.toList()
     }
 
+    /** Search entries not configured in the Dock, including alias-aware exclusion. */
+    fun unselectedSearchApps(ctx: Context, query: String): List<RootController.RecentApp> {
+        val q = query.trim().replace(" ", "").lowercase(Locale.ROOT)
+        if (q.isBlank()) return emptyList()
+        val ids = enabledIds(ctx)
+        val snap = entries
+        return snap.asSequence().filter {
+            !selected(it.id, ids, snap) && !AppFilterManager.isFiltered(it.pkg) &&
+                it.searchKeys.any { key -> key.contains(q) }
+        }.map { RootController.RecentApp(it.id, it.label, it.component, it.icon, -1) }.toList()
+    }
+
     fun launch(ctx: Context, app: RootController.RecentApp): Boolean {
         val entry = entries.firstOrNull { it.id == app.pkg } ?: return false
         return runCatching {

@@ -65,7 +65,7 @@ class DockOverlayService : Service(),
         private const val MAIN_PANEL_Y_DP = 0
 
         /** 搜索面板未测量前的预期高度 */
-        private const val SEARCH_PANEL_H_DP = 406
+        private const val SEARCH_PANEL_H_DP = 453
 
         /** 后台静默预热的图标数量 */
         private const val ICON_PREWARM_COUNT = 35
@@ -373,6 +373,8 @@ class DockOverlayService : Service(),
     }
 
     private fun addWindow(name: String, view: View, lp: WindowManager.LayoutParams, attempt: Int = 0) {
+        // A failed asynchronous SEARCH mount must not resurrect a cancelled search window.
+        if (name == "search-panel" && searchPanel !== view) return
         try {
             win().addView(view, lp)
             Log.i(TAG, "$name attached as ${typeName(lp.type)} (attempt ${attempt + 1})")
@@ -389,6 +391,13 @@ class DockOverlayService : Service(),
                 ui.postDelayed({ addWindow(name, view, lp, attempt + 1) }, 300L shl attempt)
             } else {
                 toast("$name 挂载失败：${t.javaClass.simpleName}")
+                if (name == "search-panel" && searchPanel === view && panelMode == Mode.SEARCH && state == State.SHOWN) {
+                    // Preserve a usable MAIN surface instead of leaving an invisible SEARCH guard.
+                    removeSearchPanel()
+                    panelMode = Mode.MAIN
+                    enterMain()
+                    syncDockGuard()
+                }
             }
         }
     }
@@ -978,15 +987,24 @@ class DockOverlayService : Service(),
         lp.type = overlayType()
         applyPanelBottomAnchor(lp)
         GlassBlurHelper.clearWindowBlur(lp)
-        sp.alpha = 0f
-        sp.translationY = dp(18).toFloat()
-
-        addWindow("search-panel", sp, lp)
+        sp.alpha = 0.78f
+        sp.translationY = dp(26).toFloat()
         searchPanel = sp
         searchAttached = true
 
-        removeMainPanel()
-        animateIn(listOf(sp))
+        // Keep MAIN visible until SEARCH has a measured window; the incoming sheet starts
+        // almost opaque to avoid flashing the underlying app during the transition.
+        var entered = false
+        sp.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (searchPanel !== sp || panelMode != Mode.SEARCH || !sp.isAttachedToWindow) return@addOnLayoutChangeListener
+            if (!entered && sp.width > 0 && sp.height > 0) {
+                entered = true
+                removeMainPanel()
+                animateIn(listOf(sp))
+            }
+            if (state == State.SHOWN) syncDockGuard()
+        }
+        addWindow("search-panel", sp, lp)
         loadCatalogAsync()
     }
 
@@ -1035,25 +1053,29 @@ class DockOverlayService : Service(),
         }
     }
 
-    private fun refreshSearchCandidates() {
+    fun refreshSearchCandidates() {
         val sp = searchPanel ?: return
-        sp.candidates = (if (sp.query.isBlank()) emptyList() else QuickShortcuts.selectedApps(this, sp.query)) + AppCatalog.search(sp.query, sp.t9Mode, RootController.cached())
+        val apps = AppCatalog.search(sp.query, sp.t9Mode, RootController.cached())
+        val shortcuts = if (DockTheme.searchOtherShortcuts(this) && sp.query.isNotBlank())
+            QuickShortcuts.unselectedSearchApps(this, sp.query) else emptyList()
+        sp.candidates = apps + shortcuts
     }
 
     private fun animateIn(views: List<View>) {
         if (views.isEmpty()) return
         animator?.cancel()
         for (v in views) {
-            v.translationY = dp(18).toFloat()
-            v.alpha = 0f
+            v.translationY = dp(26).toFloat()
+            v.alpha = 0.78f
         }
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 170L
+            duration = 200L
+            interpolator = enterInterpolator
             addUpdateListener { a ->
                 val f = a.animatedValue as Float
                 for (v in views) {
-                    v.alpha = f
-                    v.translationY = dp(18) * (1f - f)
+                    v.alpha = 0.78f + 0.22f * f
+                    v.translationY = dp(26) * (1f - f)
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -1272,7 +1294,7 @@ class DockOverlayService : Service(),
     }
 
     override fun onOpenSearch() {
-        if (state != State.SHOWN) return
+        if (state != State.SHOWN || panelMode != Mode.MAIN) return
         Log.i(TAG, "open search panel")
         showPanel(Mode.SEARCH)
     }
@@ -1284,8 +1306,7 @@ class DockOverlayService : Service(),
     }
 
     override fun onQueryChanged(query: String, t9Mode: Boolean) {
-        val sp = searchPanel ?: return
-        sp.candidates = (if (query.isBlank()) emptyList() else QuickShortcuts.selectedApps(this, query)) + AppCatalog.search(query, t9Mode, RootController.cached())
+        refreshSearchCandidates()
         resetAutoHide()
     }
 
