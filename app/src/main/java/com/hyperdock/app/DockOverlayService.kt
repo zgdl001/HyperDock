@@ -127,6 +127,7 @@ class DockOverlayService : Service(),
     private var touchDaemon: TouchDaemon? = null
 
     private var mainPanel: MainDockPanelView? = null
+    private var homeSnapshot: List<RootController.RecentApp>? = null
     private var mainPanelLp: WindowManager.LayoutParams? = null
     private var mainPanelAttached = false
     private var quickStrip: QuickActionStrip? = null
@@ -481,6 +482,7 @@ class DockOverlayService : Service(),
     }
 
     private fun detachAllPanels() {
+        homeSnapshot = null
         removeMainPanel()
         removeSearchPanel()
         panelMode = Mode.MAIN
@@ -921,7 +923,8 @@ class DockOverlayService : Service(),
         val mp = ensureMainPanel(p)
         mp.windowStopsAboveNavBar = false
         mp.setBlurSuppressed(false)
-        mp.apps = AppSorter.sort(this, AppCatalog.orderedApps(RootController.cached()))
+        val ordered = homeSnapshot ?: AppSorter.sort(this, AppCatalog.orderedApps(RootController.cached())).also { homeSnapshot = it }
+        mp.apps = ordered
         mp.resetScroll()
 
         val fresh = !mainPanelAttached
@@ -1019,7 +1022,7 @@ class DockOverlayService : Service(),
                 IconBitmapCache.prewarm(this, ordered.map { it.pkg }, ICON_PREWARM_COUNT)
                 ui.post {
                     if (state == State.DRAGGING) return@post
-                    mainPanel?.apps = ordered
+                    applyHomeRefresh(ordered)
                     if (panelMode == Mode.SEARCH) refreshSearchCandidates()
                 }
             } catch (t: Throwable) {
@@ -1030,6 +1033,7 @@ class DockOverlayService : Service(),
 
     private fun handleFilterChanged() {
         if (state == State.DRAGGING) return
+        homeSnapshot = null
         AppCatalog.invalidateCache()
         val exec = io ?: return
         exec.execute {
@@ -1042,7 +1046,7 @@ class DockOverlayService : Service(),
                 IconBitmapCache.prewarm(this, ordered.map { it.pkg }, ICON_PREWARM_COUNT)
                 ui.post {
                     if (state == State.DRAGGING) return@post
-                    mainPanel?.apps = ordered
+                    applyHomeRefresh(ordered)
                     if (panelMode == Mode.SEARCH) refreshSearchCandidates()
                     if (mainPanelAttached && state == State.SHOWN && panelMode == Mode.MAIN) syncDockGuard()
                     Log.i(TAG, "filter changed: recents=${list.size} ordered=${ordered.size}")
@@ -1162,6 +1166,18 @@ class DockOverlayService : Service(),
         }
     }
 
+    // Keep the current grid order while visible; update only task metadata.
+    private fun applyHomeRefresh(ordered: List<RootController.RecentApp>) {
+        if (state == State.DRAGGING) return
+        val snap = homeSnapshot
+        if (state == State.HIDDEN || snap == null || snap.isEmpty() || (snap.size < 20 && ordered.size >= 20)) {
+            if (state == State.SHOWN) homeSnapshot = ordered
+            mainPanel?.apps = ordered
+        } else {
+            // Keep the snapshot untouched until the next summon, even if task IDs change.
+        }
+    }
+
     private fun ensureFreshData() {
         refreshQuickActions()
         val age = RootController.cacheAgeMs()
@@ -1177,7 +1193,7 @@ class DockOverlayService : Service(),
     private fun barRefreshIfStale(force: Boolean) {
         if (!force) {
             val cached = RootController.cached()
-            mainPanel?.apps = AppSorter.sort(this, AppCatalog.orderedApps(cached))
+            applyHomeRefresh(AppSorter.sort(this, AppCatalog.orderedApps(cached)))
             if (panelMode == Mode.SEARCH) refreshSearchCandidates()
             return
         }
@@ -1194,7 +1210,7 @@ class DockOverlayService : Service(),
                 val ordered = AppSorter.sort(this, AppCatalog.orderedApps(list))
                 ui.post {
                     refreshing.set(false)
-                    mainPanel?.apps = ordered
+                    applyHomeRefresh(ordered)
                     if (panelMode == Mode.SEARCH) refreshSearchCandidates()
                 }
             } catch (t: Throwable) {
@@ -1213,6 +1229,7 @@ class DockOverlayService : Service(),
             if (!opened) toast("快捷启动失败：${app.label}，应用版本可能不支持")
             return
         }
+        val fromSearch = panelMode == Mode.SEARCH && searchPanel?.query?.isNotBlank() == true
         Log.i(TAG, "tap ${app.pkg} taskId=${app.taskId}")
         hideDock()
         val exec = io ?: return
@@ -1224,18 +1241,21 @@ class DockOverlayService : Service(),
                 false
             }
             var verified = ok
+            var confirmed = ok
             if (!verified) {
                 // HyperOS 上 am start 可能在任务前置或动画未完成时返回 false，先复检前台避免误报
                 verified = RootController.waitForeground(app.pkg, 450) ||
                     RootController.foregroundPackage() == app.pkg
+                confirmed = verified
                 if (!verified) {
                     verified = try {
                         val launchIntent = packageManager.getLaunchIntentForPackage(app.pkg)
                         if (launchIntent != null) {
                             launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                             startActivity(launchIntent)
-                            RootController.waitForeground(app.pkg, 400) ||
-                                RootController.foregroundPackage() == app.pkg || true
+                            confirmed = RootController.waitForeground(app.pkg, 400) ||
+                                RootController.foregroundPackage() == app.pkg
+                            true
                         } else {
                             false
                         }
@@ -1247,7 +1267,7 @@ class DockOverlayService : Service(),
             }
             Log.i(TAG, "switch ${app.pkg} -> raw=$ok verified=$verified")
             if (verified) {
-                AppSorter.recordLaunch(this, app.pkg)
+                if (confirmed) AppSorter.recordLaunch(this, app.pkg, fromSearch)
             } else {
                 ui.post { toast("切换失败：${app.label}") }
             }

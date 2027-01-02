@@ -327,7 +327,9 @@ object AppCatalog {
             if (score >= 0) scored.add(score to app)
         }
 
-        scored.sortBy { it.first }
+        val order = AppSorter.searchOrder().withIndex().associate { it.value to it.index }
+        scored.sortWith(compareBy<Pair<Int, RootController.RecentApp>> { it.first }
+            .thenBy { order[it.second.pkg] ?: Int.MAX_VALUE })
         return scored.map { it.second }
     }
 
